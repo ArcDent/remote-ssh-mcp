@@ -72,6 +72,26 @@ describe("checkCommand", () => {
     expect(checkCommand("uptime", deny)).toBeNull();
   });
 
+  it.each([
+    "systemctl reboot", "sudo reboot", "init 6", "telinit 6", "shutdown -r now", "shutdown -r", "shutdown --reboot +0",
+  ])("普通重启被拦时提示改用 reboot 工具：%s", (cmd) => {
+    expect(checkCommand(cmd, deny, false, true)).toMatch(/^已拦截电源类命令.*这次调用没有执行.*reboot 工具/);
+  });
+
+  it.each([
+    "poweroff", "shutdown -h now", "shutdown -r +5", "shutdown -r -c", "systemctl kexec",
+  ])("其他电源操作被拦时仍提示手动执行：%s", (cmd) => {
+    expect(checkCommand(cmd, deny, false, true)).toMatch(/自己 ssh 上去执行.*SSH_MCP_ALLOW_POWER=1/);
+  });
+
+  it.each(["Restart-Computer", "shutdown -r"])("PowerShell 命令被拦时仍提示手动执行：%s", (cmd) => {
+    expect(checkCommand(cmd, deny, true, true)).toMatch(/自己 ssh 上去执行.*SSH_MCP_ALLOW_POWER=1/);
+  });
+
+  it("启用 reboot 工具不影响已放行的电源命令", () => {
+    expect(checkCommand("systemctl reboot", { ...deny, allowPower: true }, false, true)).toBeNull();
+  });
+
   it("读取环境变量，只有值恰好是 1 才放开", () => {
     expect(guardEnv({ SSH_MCP_ALLOW_POWER: "1", SSH_MCP_ALLOW_PKG: "true" })).toEqual({
       allowPower: true,

@@ -37,24 +37,24 @@ export function registerPipe(server: McpServer, on: ToolFilter): void {
         "两端各自可带 sudo、pswd、conn，用法同 exec。返回两端的退出码、传输的字节数和 sha256。",
       inputSchema,
     },
-    (a, extra) => pipe(a, extra),
+    (a, extra) => pipe(a, extra, on("reboot")),
   );
 }
 
-async function pipe(a: PipeArgs, extra: ToolExtra): Promise<CallToolResult> {
+async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise<CallToolResult> {
   const from = "host" in a.from ? a.from : undefined;
   const file = "file" in a.from ? localFile(a.from.file) : undefined;
   if (file === null) return text(`from.file 要是本机上的普通文件：${"file" in a.from ? a.from.file : ""}`, true);
   const ends = from ? [from, a.to] : [a.to];
   for (const e of ends) {
     assertHost(e.host);
-    const refusal = sudoRefusal(e) ?? checkCommand(e.cmd);
+    const refusal = sudoRefusal(e) ?? checkCommand(e.cmd, undefined, false, rebootTool);
     if (refusal) return text(refusal, true);
   }
   if (stdinIsScript(a.to.cmd)) {
     if (!file) return text("to.cmd 从标准输入读脚本时，来源只能是本机文件，这样才能先检查脚本里的命令。", true);
     if (statSync(file).size > MAX_SCRIPT_BYTES) return text("to.cmd 从标准输入读脚本时，脚本不能超过 1 MB。", true);
-    const refusal = checkCommand(readFileSync(file, "utf8"));
+    const refusal = checkCommand(readFileSync(file, "utf8"), undefined, false, rebootTool);
     if (refusal) return text(refusal, true);
   }
   // 两端都先连上再开始传：来源连不上时，去处会收到空的输入，`cat > 文件` 这类命令就把文件清空了。

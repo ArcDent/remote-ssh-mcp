@@ -8,7 +8,7 @@ import { decodeClixml, hostShells, powershellCommand, SHELLS, type Shell } from 
 import { clampTimeout } from "../ssh.js";
 import {
   connArg, hostArg, inContainer, maxCharsArg, progressReporter, runRaw, sudoArgs, sudoRefusal, timeoutArg,
-  type ToolExtra,
+  type ToolExtra, type ToolFilter,
 } from "./common.js";
 
 const MAX_CMDS = 10;
@@ -45,7 +45,7 @@ const inputSchema = {
 
 type ExecArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
-export function registerExec(server: McpServer): void {
+export function registerExec(server: McpServer, on: ToolFilter): void {
   const shells = hostShells(process.env.SSH_MCP_HOST_SHELLS);
   server.registerTool(
     "exec",
@@ -55,7 +55,7 @@ export function registerExec(server: McpServer): void {
         listHosts().map((h) => (shells.has(h) ? `${h} (${shells.get(h)})` : h)).join(", "),
       inputSchema,
     },
-    (args, extra) => exec(args, extra, shells),
+    (args, extra) => exec(args, extra, shells, on),
   );
 }
 
@@ -66,7 +66,7 @@ interface Run {
   shell: Shell;
 }
 
-async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>): Promise<CallToolResult> {
+async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>, on: ToolFilter): Promise<CallToolResult> {
   const hosts = typeof a.host === "string" ? [a.host] : [...new Set(a.host)];
   for (const h of hosts) assertHost(h);
   if ((a.cmd === undefined) === (a.cmds === undefined)) return text("cmd 和 cmds 必须且只能传一个。", true);
@@ -87,11 +87,12 @@ async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>): 
   if (a.container && runs.some((r) => r.shell !== "posix")) return text("container 只支持 shell posix。", true);
   const badSudo = runs.map((r) => sudoRefusal({ sudo: a.sudo, pswd: a.pswd, posix: r.shell === "posix" })).find(Boolean);
   if (badSudo) return text(badSudo, true);
+  const rebootTool = on("reboot") && !a.container;
   for (const r of runs) {
     const ps = r.shell !== "posix";
     const refusal =
-      checkCommand(r.cmd, undefined, ps) ??
-      (a.stdin !== undefined && !ps && stdinIsScript(r.cmd) ? checkCommand(a.stdin) : null);
+      checkCommand(r.cmd, undefined, ps, rebootTool) ??
+      (a.stdin !== undefined && !ps && stdinIsScript(r.cmd) ? checkCommand(a.stdin, undefined, ps, rebootTool) : null);
     if (refusal) return text(refusal, true);
   }
   const lines = runs.map((r) => remote(r, a.container));

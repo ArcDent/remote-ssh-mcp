@@ -67,7 +67,7 @@
 
 ## reboot
 
-默认不出现，在 `SSH_MCP_TOOLS` 里写上 `reboot` 就能用，写上它就表示允许 agent 重启主机，不用另设 `SSH_MCP_ALLOW_POWER`。`SSH_MCP_ALLOW_POWER` 只管 `exec` 里的重启关机命令，两边互不影响。
+默认不出现，在 `SSH_MCP_TOOLS` 里写上 `reboot` 就能用，写上它就表示允许 agent 重启主机，不用另设 `SSH_MCP_ALLOW_POWER`。`SSH_MCP_ALLOW_POWER` 只管 `exec`、`pipe` 里的重启关机命令，两边互不影响。开了 `reboot` 时，服务说明会告诉 agent 重启用它；`exec`、`pipe` 拦下 `reboot`、`systemctl reboot`、`init 6`、`shutdown -r now` 这类普通重启时，拒绝文字也会指向它。
 
 ```json
 {"host":"web1","sudo":true,"wait":300}

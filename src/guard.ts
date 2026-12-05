@@ -64,7 +64,12 @@ const WRAPPERS = new Map<string, ValueOpts>([
 const SYSTEMCTL_OPTS = opts("HMtpnos", "host", "machine", "type", "property", "lines", "output", "signal", "state", "kill-whom", "root", "job-mode", "what");
 const APT_OPTS = opts("octa", "option", "config-file", "target-release", "host-architecture");
 
-type Danger = { kind: "power" | "pkg"; word: string };
+type Danger = {
+  kind: "power" | "pkg";
+  word: string;
+  /** 普通重启，可以改用 reboot 工具。 */
+  reboot?: boolean;
+};
 
 interface GuardEnv {
   allowPower: boolean;
@@ -75,10 +80,16 @@ export function guardEnv(env: NodeJS.ProcessEnv = process.env): GuardEnv {
   return { allowPower: env.SSH_MCP_ALLOW_POWER === "1", allowPkg: env.SSH_MCP_ALLOW_PKG === "1" };
 }
 
-/** 返回拒绝理由；命令可以运行时返回 null。`powershell` 为 true 时按 PowerShell 的规则检查。 */
-export function checkCommand(cmd: string, env: GuardEnv = guardEnv(), powershell = false): string | null {
+/**
+ * 返回拒绝理由；命令可以运行时返回 null。`powershell` 为 true 时按 PowerShell 的规则检查。
+ * `rebootTool` 为 true 时，普通重启的拒绝文字改为指向 reboot 工具。
+ */
+export function checkCommand(cmd: string, env: GuardEnv = guardEnv(), powershell = false, rebootTool = false): string | null {
   for (const d of powershell ? findPwshDangers(cmd) : findDangers(cmd)) {
     if (d.kind === "power" && !env.allowPower) {
+      if (rebootTool && !powershell && d.reboot) {
+        return `已拦截电源类命令「${d.word}」，这次调用没有执行。要普通重启这台 Linux 主机，请改用本服务的 reboot 工具（还没加载就先搜索 reboot），非 root 登录时带 sudo: true，它会等主机回来再报告。`;
+      }
       return `已拦截电源类命令「${d.word}」。请让用户自己 ssh 上去执行，或设置 SSH_MCP_ALLOW_POWER=1 放开。`;
     }
     if (d.kind === "pkg" && !env.allowPkg) {
@@ -103,19 +114,29 @@ export function findDangers(cmd: string, depth = 0): Danger[] {
   return found;
 }
 
+function shutdownReboots(rest: string[]): boolean {
+  if (!rest.includes("-r") && !rest.includes("--reboot")) return false;
+  if (rest.some((a) => ["-c", "--cancel", "-k", "-h", "-H", "--halt", "-P", "--poweroff"].includes(a))) return false;
+  const [time] = positionals(rest, NO_OPTS);
+  return time === undefined || time === "now" || time === "+0";
+}
+
 /**
  * 判断一条命令是不是电源类或装包类（`name` 已转小写、去掉 `.exe`）。交给 shell、su -c、eval、
  * cmd /c 和 powershell -Command 的脚本递归检查。
  */
 function classify(name: string, rest: string[], depth: number): Danger[] {
-  if (POWER.has(name)) return [{ kind: "power", word: name }];
+  if (POWER.has(name)) {
+    const reboot = name === "reboot" || (name === "shutdown" && shutdownReboots(rest));
+    return [{ kind: "power", word: name, reboot }];
+  }
   if (name === "init" || name === "telinit") {
     const [level] = positionals(rest, NO_OPTS);
-    if (level === "0" || level === "6") return [{ kind: "power", word: `${name} ${level}` }];
+    if (level === "0" || level === "6") return [{ kind: "power", word: `${name} ${level}`, reboot: level === "6" }];
   }
   if (name === "systemctl") {
     const [verb, ...units] = positionals(rest, SYSTEMCTL_OPTS);
-    if (verb && SYSTEMCTL_POWER.has(verb)) return [{ kind: "power", word: `systemctl ${verb}` }];
+    if (verb && SYSTEMCTL_POWER.has(verb)) return [{ kind: "power", word: `systemctl ${verb}`, reboot: verb === "reboot" }];
     if (verb && SYSTEMCTL_STARTERS.has(verb)) {
       // isolate 会给不带后缀的名字补上 .target
       const unit = units.find((u) => POWER_TARGETS.has(verb === "isolate" && !u.includes(".") ? `${u}.target` : u));
