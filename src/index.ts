@@ -12,9 +12,12 @@ import { registerReboot } from "./tools/reboot.js";
 
 // 源码和构建产物都在包根目录的下一层，package.json 就在上一级
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-const server = new McpServer({ name: "remote-ssh", version });
 const on = toolFilter(process.env.SSH_MCP_TOOLS);
-registerExec(server);
+const server = new McpServer(
+  { name: "remote-ssh", version },
+  on("reboot") ? { instructions: "要立即重启 Linux 主机用 reboot 工具，exec、pipe 里的重启命令会被拦下。" } : undefined,
+);
+registerExec(server, on);
 registerFiles(server, on);
 registerPipe(server, on);
 registerReboot(server, on);

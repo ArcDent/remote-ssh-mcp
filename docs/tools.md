@@ -61,11 +61,13 @@
 - 来源中途失败时，去处收到的是已经传出的那部分，可能是空的，`cat > 文件` 会留下不完整的文件，写之前最好先确认来源命令没问题。
 - 去处先结束时，工具会停掉来源。
 - `to.cmd` 是 `sh`、`bash -s` 这类从标准输入读脚本的命令时，来源只能是本机文件，脚本先过危险命令检查，最大 1 MB。
+- `tar -C 目录` 要求目录已经存在，否则报 `Cannot open: No such file or directory`。去处不确定有没有这个目录时，写成 `mkdir -p 目录 && tar -C 目录 -xf -`。
+- 登录 shell 是 Git Bash 的 Windows 主机，命令按 Linux 语法写，路径写 `G:/x` 或 `/g/x`，不要用 cmd 的 `2>nul`、`&`。GNU tar 报错时会把冒号显示成 `\:`，看到 `G\:/x` 不代表路径被转义了。
 - 只能往主机上写，不能写到本机。
 
 ## reboot
 
-默认不出现，在 `SSH_MCP_TOOLS` 里写上 `reboot` 就能用，写上它就表示允许 agent 重启主机，不用另设 `SSH_MCP_ALLOW_POWER`。`SSH_MCP_ALLOW_POWER` 只管 `exec` 里的重启关机命令，两边互不影响。
+默认不出现，在 `SSH_MCP_TOOLS` 里写上 `reboot` 就能用，写上它就表示允许 agent 重启主机，不用另设 `SSH_MCP_ALLOW_POWER`。`SSH_MCP_ALLOW_POWER` 只管 `exec`、`pipe` 里的重启关机命令，两边互不影响。开了 `reboot` 时，服务说明会告诉 agent 重启用它；`exec`、`pipe` 拦下 `reboot`、`systemctl reboot`、`init 6`、`shutdown -r now` 这类普通重启时，拒绝文字也会指向它。
 
 ```json
 {"host":"web1","sudo":true,"wait":300}

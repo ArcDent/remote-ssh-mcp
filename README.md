@@ -11,7 +11,7 @@
 - 把一台主机上命令的输出直接接到另一台主机的命令上，或把本机文件推到主机上，数据不落本机磁盘。
 - 非 root 账号也能以 root 身份运行命令，sudo 要密码时由 agent 传入。
 - 输出里的密码、token 默认打码。
-- 重启关机、装包卸包这类危险命令默认拦下，并提示 agent 让用户手动执行。
+- 重启关机、装包卸包这类危险命令默认拦下，并提示 agent 让用户手动执行；开了 `reboot` 工具时，普通重启会提示 agent 改用它。
 
 ## 工具一览
 
@@ -54,7 +54,7 @@
 }
 ```
 
-想固定版本就写成 `@arcdent/remote-ssh-mcp@0.2.0`。从源码运行时，先在仓库里 `npm install`（会顺带构建），再把配置改成 `"command": "node"`、`"args": ["/path/to/remote-ssh-mcp/dist/index.js"]`。
+想固定版本就写成 `@arcdent/remote-ssh-mcp@0.3.0`。从源码运行时，先在仓库里 `npm install`（会顺带构建），再把配置改成 `"command": "node"`、`"args": ["/path/to/remote-ssh-mcp/dist/index.js"]`。
 
 <details>
 <summary>Claude Code</summary>
