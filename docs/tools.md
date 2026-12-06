@@ -67,24 +67,35 @@
 
 ## reboot
 
-默认不出现，在 `SSH_MCP_TOOLS` 里写上 `reboot` 就能用，写上它就表示允许 agent 重启主机，不用另设 `SSH_MCP_ALLOW_POWER`。`SSH_MCP_ALLOW_POWER` 只管 `exec`、`pipe` 里的重启关机命令，两边互不影响。开了 `reboot` 时，服务说明会告诉 agent 重启用它；`exec`、`pipe` 拦下 `reboot`、`systemctl reboot`、`init 6`、`shutdown -r now` 这类普通重启时，拒绝文字也会指向它。
+默认不出现，在 `SSH_MCP_TOOLS` 里写上 `reboot` 就能用，写上它就表示允许 agent 重启主机，不用另设 `SSH_MCP_ALLOW_POWER`。`SSH_MCP_ALLOW_POWER` 只管 `exec`、`pipe` 里的重启关机命令，两边互不影响。支持 Linux 和 Windows 主机；Windows 主机指登录 shell 是 Git Bash、cmd 或 PowerShell 的 Windows，服务自动识别，不用另配。
 
 ```json
 {"host":"web1","sudo":true,"wait":300}
 ```
 
-1. 读一次 boot_id，在后台发出 `systemctl reboot`，没有 systemctl 时用 `reboot`。
-2. 每 5 秒重新连一次，boot_id 变了才算重启过、主机回来了。
-3. 返回大约停机多久、`uptime` 和 `systemctl --failed` 列出的失败服务。
+普通重启按主机系统分别处理：
+
+- Linux：先读一次 boot_id，在后台发出 `systemctl reboot`，没有 systemctl 时用 `reboot`；每 5 秒重新连一次，boot_id 变了才算重启过、回来了，随后返回大约停机多久、`uptime` 和 `systemctl --failed` 列出的失败服务。
+- Windows：用 Windows PowerShell 执行 `shutdown.exe /r /t 5`，5 秒后重启；每 5 秒连一次，读到的开机时长比发出重启后过去的时间还短，就算重启过、回来了，随后返回大约停机多久、开机时间，以及设为自动启动、却没在运行、而且是出错停下的服务。
+
+带 `firmware_setup: true` 时重启进 BIOS/UEFI 设置界面：Linux 先问 systemd 这台机器支不支持，支持才重启；Windows 的重启命令多加 `/fw`。主机一掉线就返回，告诉 agent 主机停在设置界面，需要有人到机器前操作，等待上限也用 `wait`。
 
 | 情况 | 结果 |
 |---|---|
-| 到 `wait` 秒 boot_id 一直没变 | 报错，重启命令可能没生效 |
+| 主机不是 Linux 也不是 Windows，如 macOS | 直接报错，不重启 |
+| Linux 非 root 登录且没带 `sudo` | 直接报错，不发重启 |
+| Windows 传了 `sudo` 或 `pswd` | 忽略 `sudo` 和 `pswd`，结果里会注明 |
+| 到 `wait` 秒 boot_id 一直没变，或 Windows 一直没有重启过的迹象 | 报错，重启命令可能没生效 |
 | 到 `wait` 秒主机还连不上 | 报错，可能还在启动，稍后用 `exec` 再看 |
-| 非 root 登录且没带 `sudo` | 直接报错，不发重启 |
+| 带 `firmware_setup: true`，Linux 主机不支持进设置界面 | 直接报错，不重启 |
+| 带 `firmware_setup: true`，等待期间主机直接回到了系统 | 报错，主机没停在设置界面 |
+| 带 `firmware_setup: true`，到 `wait` 秒主机一直没掉线 | 报错，重启命令可能没生效 |
 
 - `wait` 默认 300 秒，可设 30 到 900 秒。
-- 只支持 Linux 主机；`sudo`、`pswd`、`conn` 的用法同 `exec`。
+- `sudo`、`pswd`、`conn` 的用法同 `exec`。
+- 开了 `reboot` 时，服务说明会告诉 agent 重启用它；`exec`、`pipe` 拦下以下命令也会提示改用 `reboot`：Linux 的 `reboot`、`systemctl reboot`、`init 6`、`shutdown -r now`，Windows 的 `shutdown /r` 且 `/t` 不写或不超过 30 秒，以及 PowerShell 里不带参数或只带 `-Force` 的 `Restart-Computer`。
+- 开了 `reboot` 时，`exec`、`pipe` 拦下 `systemctl reboot --firmware-setup` 或 `shutdown /r /fw` 会提示改用 `reboot` 并带 `firmware_setup: true`。
+- 延时重启如 Linux 的 `shutdown -r +5` 或 Windows `/t` 超过 30 秒，重启别的机器如带 `/m` 的 `shutdown`、带 `-H` 或 `-M` 的 `systemctl`、带别的参数或经管道传入主机名的 `Restart-Computer`，以及取消重启的 `shutdown /a`，仍然照原来的提示拦下。
 
 ## cf_api
 
@@ -116,25 +127,42 @@ chmod 600 ~/.config/remote-ssh-mcp/cloudflare/own
 
 ## 以 root 身份运行
 
-每个工具都能加 `sudo: true`，整条命令以 root 身份运行。sudo 要密码时再传 `pswd`，一般填登录用户自己的密码；主机的 sudo 配置里设了 `rootpw` 时才填 root 的密码。
+每个工具都能加 `sudo: true`，整条命令以 root 身份运行。密码按这个顺序取：调用时传了 `pswd` 就用 `pswd`；没传就用这台主机的密码文件；都没有就按免密 sudo 处理。密码一般填登录用户自己的，主机的 sudo 配置里设了 `rootpw` 时才填 root 的密码。
 
 ```json
 {"host":"web1","cmd":"systemctl restart nginx","sudo":true,"pswd":"<登录用户的密码>"}
 ```
 
+把环境变量 `SSH_MCP_SUDO_PW_DIR` 设成一个目录，就可以预先存好各主机的密码。每台主机一个文件，文件名就是 `~/.ssh/config` 里的主机别名，内容是这台主机登录用户的 sudo 密码，只写一行，末尾可以有一个换行，文件权限必须是 600 或 400。
+
+```bash
+mkdir -p ~/.config/remote-ssh-mcp/sudo && chmod 700 ~/.config/remote-ssh-mcp/sudo
+printf '%s\n' '<web1 登录用户的密码>' > ~/.config/remote-ssh-mcp/sudo/web1
+chmod 600 ~/.config/remote-ssh-mcp/sudo/web1
+```
+
+把 `SSH_MCP_SUDO_PW_DIR` 设成这个目录，加进 MCP 配置的环境变量里。
+
 | 情况 | 结果 |
 |---|---|
 | 主机的 sudo 免密 | 只传 `sudo: true` 就行，传了 `pswd` 也用不上 |
 | 本来就用 root 登录 | 直接运行，主机没装 sudo 也行 |
-| sudo 要密码，传了 `pswd` | 以 root 身份运行 |
-| sudo 要密码，没传 `pswd` | 立即失败，提示传 `pswd` |
+| sudo 要密码，传了 `pswd` | 用 `pswd` 以 root 身份运行，优先于密码文件 |
+| sudo 要密码，没传 `pswd`，有密码文件 | 读取这台主机的密码文件，以 root 身份运行 |
+| sudo 要密码，没传 `pswd`，没有密码文件 | 立即失败，提示 agent 请用户把密码存进这个目录，或向用户要密码后带 `pswd` 重试 |
 | `pswd` 错了 | 失败，只试一次，不会连错几次把账号锁住 |
+| 密码文件里的密码被 sudo 拒绝 | 调用失败，返回中文提示请用户更新这个文件；服务在这次运行期间停用这个文件，文件改过之后才会再读，免得连错几次把账号锁住 |
+| 密码文件权限不是 600 或 400 | 调用时报错并提示 `chmod 600` |
 | 非 root 登录，主机没装 sudo | 失败，`exit=127` |
 
 带 sudo 时家目录也换成 root 的，`file_write` 的自动备份随之存进 `/root/ops-backups/`。
 
 - `pswd` 只能和 `sudo: true` 一起传。
 - `shell` 是 `pwsh` 或 `powershell` 时不能用 sudo。
+- 带 `conn.user` 换了登录用户，或带 `conn.port` 改了端口时，不读密码文件；sudo 要密码时会提示 agent 向用户要密码后带 `pswd` 重试。
+- 别名以 `.` 开头或含 `/`、`\` 的主机不读密码文件。
+- 密码文件能保证：密码不出现在工具参数、远端命令行和返回结果里，也就不会进 agent 的对话记录。
+- 密码文件保证不了：agent 和本服务以同一个系统用户运行，agent 能直接读这个目录里的文件。
 
 ## 单次改连接参数
 
@@ -180,7 +208,7 @@ chmod 600 ~/.config/remote-ssh-mcp/cloudflare/own
 
 | 环境变量 | 设为 `1` 才放开的命令 |
 |---|---|
-| `SSH_MCP_ALLOW_POWER` | 电源类命令：reboot、shutdown、poweroff、halt、`init 0/6`、`systemctl reboot/poweroff/halt`、`systemctl start poweroff.target`、写 `/proc/sysrq-trigger`、`wpeutil reboot` 等，PowerShell 下还有 Restart-Computer、Stop-Computer。命令名不分大小写，`shutdown.exe` 也算。`reboot` 工具不受它影响。 |
+| `SSH_MCP_ALLOW_POWER` | 电源类命令：reboot、shutdown、poweroff、halt、`init 0/6`、`systemctl reboot/poweroff/halt`、`systemctl start poweroff.target`、写 `/proc/sysrq-trigger`、`wpeutil reboot` 等，PowerShell 下还有 Restart-Computer、Stop-Computer。命令名不分大小写，`shutdown.exe` 也算。`reboot` 工具不受它影响；开了 `reboot` 时，普通重启和重启进 BIOS 会提示改用它，见「reboot」。 |
 | `SSH_MCP_ALLOW_PKG` | 装包类命令：apt / apt-get / aptitude / yum / dnf / apk 的 install、remove、purge、upgrade 等，`dpkg -i/-r/-P/--configure`（只模拟的 `apt-get -s` 等不拦），以及 Windows 的 choco / winget / scoop 的 install、uninstall、upgrade 和 msiexec /i /x；PowerShell 下还有 Install-Package 等。 |
 
 - 只演示不执行的装包命令放行：apt / apt-get / aptitude 带 `-s`、`--simulate`、`--dry-run`、`--just-print`、`--no-act` 时不拦。

@@ -1,12 +1,14 @@
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { CallToolResult, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { z } from "zod";
 import { assertHost } from "../hosts.js";
 import { DEFAULT_MAX_CHARS, formatResult } from "../output.js";
 import {
   clampTimeout, type Conn, connArgs, KILL_GRACE_S, MAX_TIMEOUT_S, probeHost, remoteTimeoutWrap, runSsh, shQuote,
-  sudoWrap, type SshResult,
+  SUDO_BAD_PW, SUDO_NEED_PW, sudoWrap, type SshResult,
 } from "../ssh.js";
 
 // 这里不写字段说明：别名列表只在 exec 的说明里写一次。工具定义每轮都要发给模型，
@@ -83,6 +85,82 @@ export function sudoRefusal(o: { sudo?: boolean; pswd?: string; posix?: boolean 
   return null;
 }
 
+/** 文件除了属主还有别人能读时抛错，报错里用 label 称呼这个文件。 */
+export function assertPrivateFile(file: string, label: string): void {
+  const mode = statSync(file).mode & 0o777;
+  if (mode & 0o077) throw new Error(`${label} ${file} 的权限是 ${mode.toString(8)}，别人也能读；请先 chmod 600。`);
+}
+
+/** 只停用被拒密码在读取时的文件版本，不能停用等待 sudo 期间更新的密码。 */
+const disabledSudoFiles = new Map<string, number>();
+type SudoFileVersion = { file: string; mtimeMs: number };
+
+function sudoFileUsable(host: string, conn?: Conn): boolean {
+  return conn?.user === undefined && conn?.port === undefined && !host.startsWith(".") && !/[/\\]/.test(host);
+}
+
+function isDisabled(file: string, mtimeMs?: number): boolean {
+  const denied = disabledSudoFiles.get(file);
+  if (denied === undefined) return false;
+  if (denied === (mtimeMs ?? statSync(file, { throwIfNoEntry: false })?.mtimeMs)) return true;
+  disabledSudoFiles.delete(file);
+  return false;
+}
+
+/**
+ * 读 `dir` 里以主机别名命名的普通文件，同时记录修改时间。没设目录、别名不能当文件名、没有普通文件或文件被停用时
+ * 返回 undefined；权限不对、内容不是一行时抛错。内容只去掉末尾一个换行，首尾空格是密码的一部分。
+ */
+export function storedSudoPassword(host: string, dir = process.env.SSH_MCP_SUDO_PW_DIR): ({ password: string } & SudoFileVersion) | undefined {
+  if (!dir || !sudoFileUsable(host)) return undefined;
+  const file = join(dir, host);
+  const stat = statSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile() || isDisabled(file, stat.mtimeMs)) return undefined;
+  assertPrivateFile(file, "sudo 密码文件");
+  const password = readFileSync(file, "utf8").replace(/\n$/, "");
+  if (!password || /[\r\n]/.test(password)) throw new Error(`sudo 密码文件 ${file} 要只有一行密码，末尾最多一个换行。`);
+  return { password, file, mtimeMs: stat.mtimeMs };
+}
+
+/** 显式 pswd 优先。改了登录用户或端口时不读文件；从文件取密码时一并返回文件版本。 */
+export function pickSudoPassword(
+  host: string, o: { sudo?: boolean; pswd?: string; posix?: boolean; conn?: Conn }, dir?: string,
+): { pswd?: string; stored?: SudoFileVersion } {
+  if (o.pswd !== undefined) return { pswd: o.pswd };
+  if (o.sudo && o.posix !== false && sudoFileUsable(host, o.conn)) {
+    const stored = storedSudoPassword(host, dir);
+    if (stored) return { pswd: stored.password, stored: { file: stored.file, mtimeMs: stored.mtimeMs } };
+  }
+  return {};
+}
+
+const sudoMarkerLine = new RegExp(`(^|\\n)(${SUDO_BAD_PW}|${SUDO_NEED_PW})(\\r?\\n)?$`);
+
+/** 只翻译末行与本次送密方式相符的标记；密码来自文件且被拒时，停用读取时的版本。 */
+export function handleSudoMarkers(
+  stderr: string, host: string, o: { sentPassword: boolean; stored?: SudoFileVersion; conn?: Conn },
+): string {
+  return stderr.replace(sudoMarkerLine, (line, start: string, marker: string, eol = "") => {
+    if (marker === SUDO_BAD_PW) {
+      if (!o.sentPassword) return line;
+      if (!o.stored) return start;
+      // 文件在送密之后又改过，就不停用：迟到的旧结果不能盖掉新版本的状态。
+      if (statSync(o.stored.file, { throwIfNoEntry: false })?.mtimeMs === o.stored.mtimeMs) {
+        disabledSudoFiles.set(o.stored.file, o.stored.mtimeMs);
+      }
+    } else {
+      if (o.sentPassword) return line;
+      if (!sudoFileUsable(host, o.conn)) return `${start}这台主机的 sudo 要密码，这次调用用不了服务里存的密码文件（带了 conn.user 或 conn.port，或者别名不能当文件名）。不要转给用户手动执行：向用户要到密码后带 pswd 重试。${eol}`;
+      const dir = process.env.SSH_MCP_SUDO_PW_DIR;
+      const file = dir && join(dir, host);
+      if (!file || !isDisabled(file)) {
+        return `${start}这台主机的 sudo 要密码，服务里也没存。不要转给用户手动执行：请用户把登录用户的密码存进 SSH_MCP_SUDO_PW_DIR 目录下名为「${host}」的文件（权限 600）后重试；用户不想存时，向用户要到密码后带 pswd 重试。${eol}`;
+      }
+    }
+    return `${start}服务里存的 sudo 密码不对，已停用 SSH_MCP_SUDO_PW_DIR 下的「${host}」文件，文件改过之后才会再用。不要再试，也不要转给用户手动执行：请用户更新这个文件后再调用。${eol}`;
+  });
+}
+
 /**
  * 校验主机，经 ssh 运行并格式化结果。工具处理函数抛出的错误由 MCP SDK 转成 isError 结果，所以各
  * 工具都不用自己 try/catch。
@@ -93,14 +171,15 @@ export async function run(host: string, remoteCmd: string, o: RunOptions = {}): 
 }
 
 /**
- * 经 ssh 运行，不格式化结果；只有主机未知、sudo 和 pswd 组合不对或 conn 不对时才抛错。主机有 GNU `timeout` 时，
- * 到点由主机自己停掉命令，本机 ssh 客户端再多给一段宽限，这样命令在主机上就结束了，不会在 ssh 被杀后
+ * 经 ssh 运行，不格式化结果；只有主机未知、sudo 和 pswd 组合不对、conn 不对或 sudo 密码文件不对时才抛错。主机有
+ * GNU `timeout` 时，到点由主机自己停掉命令，本机 ssh 客户端再多给一段宽限，这样命令在主机上就结束了，不会在 ssh 被杀后
  * 继续运行。带 sudo 时 `timeout` 包在 sudo 里面，以 root 身份停掉命令。
  */
 export async function runRaw(host: string, remoteCmd: string, o: RunOptions = {}): Promise<SshResult> {
   assertHost(host);
   const refusal = sudoRefusal(o);
   if (refusal) throw new Error(refusal);
+  const { pswd, stored } = pickSudoPassword(host, o);
   const conn = o.conn && connArgs(host, o.conn);
   const probe = await probeHost(host, conn);
   if (probe.failure) return probe.failure;
@@ -108,7 +187,7 @@ export async function runRaw(host: string, remoteCmd: string, o: RunOptions = {}
   const timeoutS = clampTimeout(o.timeoutS);
   const timed = wrap ? remoteTimeoutWrap(remoteCmd, timeoutS, probe.msys) : remoteCmd;
   const text = typeof o.stdin === "string" ? o.stdin : undefined;
-  const line = o.sudo ? sudoWrap(timed, text, o.pswd) : { cmd: timed, stdin: text };
+  const line = o.sudo ? sudoWrap(timed, text, pswd) : { cmd: timed, stdin: text };
   const r = await runSsh(host, line.cmd, {
     timeoutS,
     // 标准输入是流时，sudo 要的密码行放在流前面。
@@ -119,6 +198,7 @@ export async function runRaw(host: string, remoteCmd: string, o: RunOptions = {}
     onTick: o.onTick ?? progressReporter(o.extra, timeoutS),
     conn,
   });
+  if (o.sudo && r.code === 1) r.stderr = handleSudoMarkers(r.stderr, host, { sentPassword: pswd !== undefined, stored, conn: o.conn });
   // timeout(1) 发 TERM 后退出码是 124，发 KILL 后是 137；命令自己提前以这两个码退出不算超时。
   if (wrap && (r.code === 124 || r.code === 137) && (r.durationMs ?? 0) >= (timeoutS - 1) * 1000) {
     r.remoteTimedOut = true;

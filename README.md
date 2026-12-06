@@ -9,9 +9,9 @@
 - 脚本和数据经标准输入传过去，在容器里跑命令，在 Windows 主机上跑 PowerShell，都不需要 agent 自己处理多层引号。
 - 写远端文件或只改其中几处，会覆盖前自动备份到 `~/ops-backups/`。
 - 把一台主机上命令的输出直接接到另一台主机的命令上，或把本机文件推到主机上，数据不落本机磁盘。
-- 非 root 账号也能以 root 身份运行命令，sudo 要密码时由 agent 传入。
+- 非 root 账号也能以 root 身份运行命令，sudo 要密码时可由服务从密码文件读取，或由 agent 传入。
 - 输出里的密码、token 默认打码。
-- 重启关机、装包卸包这类危险命令默认拦下，并提示 agent 让用户手动执行；开了 `reboot` 工具时，普通重启会提示 agent 改用它。
+- 重启关机、装包卸包这类危险命令默认拦下，并提示 agent 让用户手动执行；开了 `reboot` 工具时，普通重启和重启进 BIOS 都会提示 agent 改用它。
 
 ## 工具一览
 
@@ -21,7 +21,7 @@
 | `file_write` | 覆盖、追加或局部修改文件，覆盖和修改前自动备份 | 是 |
 | `pipe` | 在主机之间搬数据，或把本机文件推到主机上 | 是 |
 | `xui_api` | 调用 x-ui / 3x-ui 面板接口 | 否 |
-| `reboot` | 重启主机并等它回来 | 否 |
+| `reboot` | 重启 Linux 或 Windows 主机并等它回来，也能重启进 BIOS 设置 | 否 |
 | `cf_api` | 从本机调用 Cloudflare API | 否 |
 
 默认不出现的工具，要用时在环境变量 `SSH_MCP_TOOLS` 里写上，如 `exec,file_write,pipe,xui_api`。
@@ -30,7 +30,7 @@
 ## 适用范围
 
 - 适合在 `~/.ssh/config` 里配好的 Linux 主机上排查问题、改配置。
-- Windows 主机用 `exec` 加 `shell`（可用 `SSH_MCP_HOST_SHELLS` 设成默认），其余工具都按 Linux 命令写。
+- Windows 主机用 `exec` 加 `shell`，可用 `SSH_MCP_HOST_SHELLS` 设成默认；`reboot` 也支持 Windows，其余工具都按 Linux 命令写。
 - Windows PowerShell 5.1 和 pwsh 7 已在 Windows 11（Win32-OpenSSH，默认 shell 为 Git Bash）上实测过。
 - 需要交互式终端的操作（`top`、`vim`）请直接开 ssh。
 
@@ -96,6 +96,7 @@ npm run call -- exec '{"host":"web1","cmds":{"disk":"df -h / | tail -1","load":"
 | --- | --- |
 | `SSH_MCP_TOOLS` | 默认不设，只暴露 `exec`、`file_write` 和 `pipe`。设了就只暴露列出的工具（逗号分隔，`exec` 总在），如 `exec,file_write,pipe,xui_api`；设为 `all` 暴露全部 6 个。 |
 | `SSH_MCP_CF_TOKEN_DIR` | `cf_api` 读令牌的目录，放法见 [docs/tools.md](docs/tools.md#cf_api) 的「cf_api」一节。 |
+| `SSH_MCP_SUDO_PW_DIR` | 存放各主机 sudo 密码文件的目录，放法见 [docs/tools.md](docs/tools.md#以-root-身份运行) 的「以 root 身份运行」一节。 |
 | `SSH_MCP_HOST_SHELLS` | 主机的默认 shell，逗号分隔的 `别名=shell`，如 `arcwin=powershell`。`exec` 的说明里会在这些主机名后标出 shell，不传 `shell` 时就用它。 |
 | `SSH_MCP_ALLOW_POWER` | 默认不设，拦截重启、关机这类电源类命令，设为 `1` 才放开。`reboot` 工具不受它影响。 |
 | `SSH_MCP_ALLOW_PKG` | 默认不设，拦截装包、卸包这类命令，设为 `1` 才放开。 |

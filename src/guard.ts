@@ -61,14 +61,16 @@ const WRAPPERS = new Map<string, ValueOpts>([
     (w): [string, ValueOpts] => [w, NO_OPTS],
   ),
 ]);
-const SYSTEMCTL_OPTS = opts("HMtpnos", "host", "machine", "type", "property", "lines", "output", "signal", "state", "kill-whom", "root", "job-mode", "what");
+const SYSTEMCTL_OPTS = opts("HMtpnos", "host", "machine", "type", "property", "lines", "output", "signal", "state", "kill-whom", "root", "job-mode", "what", "when");
 const APT_OPTS = opts("octa", "option", "config-file", "target-release", "host-architecture");
 
 type Danger = {
   kind: "power" | "pkg";
   word: string;
-  /** 普通重启，可以改用 reboot 工具。 */
+  /** 重启本机，可以改用 reboot 工具。 */
   reboot?: boolean;
+  /** 重启进 BIOS/UEFI 设置，改用 reboot 工具时要带 firmware_setup。 */
+  firmware?: boolean;
 };
 
 interface GuardEnv {
@@ -87,8 +89,9 @@ export function guardEnv(env: NodeJS.ProcessEnv = process.env): GuardEnv {
 export function checkCommand(cmd: string, env: GuardEnv = guardEnv(), powershell = false, rebootTool = false): string | null {
   for (const d of powershell ? findPwshDangers(cmd) : findDangers(cmd)) {
     if (d.kind === "power" && !env.allowPower) {
-      if (rebootTool && !powershell && d.reboot) {
-        return `已拦截电源类命令「${d.word}」，这次调用没有执行。要普通重启这台 Linux 主机，请改用本服务的 reboot 工具（还没加载就先搜索 reboot），非 root 登录时带 sudo: true，它会等主机回来再报告。`;
+      if (rebootTool && d.reboot) {
+        if (d.firmware) return `已拦截电源类命令「${d.word}」，这次调用没有执行。要重启进 BIOS/UEFI 设置，请改用本服务的 reboot 工具并带 firmware_setup: true（还没加载就先搜索 reboot），非 root 登录时带 sudo: true。`;
+        return `已拦截电源类命令「${d.word}」，这次调用没有执行。要普通重启这台主机，请改用本服务的 reboot 工具（还没加载就先搜索 reboot），非 root 登录时带 sudo: true，它会等主机回来再报告。`;
       }
       return `已拦截电源类命令「${d.word}」。请让用户自己 ssh 上去执行，或设置 SSH_MCP_ALLOW_POWER=1 放开。`;
     }
@@ -114,11 +117,21 @@ export function findDangers(cmd: string, depth = 0): Danger[] {
   return found;
 }
 
-function shutdownReboots(rest: string[]): boolean {
-  if (!rest.includes("-r") && !rest.includes("--reboot")) return false;
-  if (rest.some((a) => ["-c", "--cancel", "-k", "-h", "-H", "--halt", "-P", "--poweroff"].includes(a))) return false;
+/** Windows 规则下出现就不算普通重启的开关：取消、远端、特殊启动、关机休眠注销，以及 Linux 的取消和关机选项。 */
+const NOT_RESTART = ["-a", "-m", "-o", "-c", "--cancel", "-k", "-h", "--halt", "-p", "--poweroff", "-s", "-l"];
+
+function shutdownRestart(rest: string[]): Pick<Danger, "reboot" | "firmware"> {
+  if (rest.some((a) => /^\/\/?[a-z]+$/i.test(a) || /^-(t|fw)$/i.test(a))) {
+    const args = rest.map((a) => a.toLowerCase().replace(/^\/\/?/, "-"));
+    const excluded = args.some((a) => NOT_RESTART.includes(a) || /^[@$]|^\+\d+$|^\d{1,2}:\d{2}$/.test(a));
+    const reboot = args.includes("-r") && !excluded &&
+      args.every((a, i) => a !== "-t" || (/^\d+$/.test(args[i + 1]) && Number(args[i + 1]) <= 30));
+    return { reboot, firmware: reboot && args.includes("-fw") };
+  }
+  if (!rest.includes("-r") && !rest.includes("--reboot")) return { reboot: false };
+  if (rest.some((a) => ["-c", "--cancel", "-k", "-h", "-H", "--halt", "-P", "--poweroff"].includes(a))) return { reboot: false };
   const [time] = positionals(rest, NO_OPTS);
-  return time === undefined || time === "now" || time === "+0";
+  return { reboot: time === undefined || time === "now" || time === "+0" };
 }
 
 /**
@@ -127,8 +140,8 @@ function shutdownReboots(rest: string[]): boolean {
  */
 function classify(name: string, rest: string[], depth: number): Danger[] {
   if (POWER.has(name)) {
-    const reboot = name === "reboot" || (name === "shutdown" && shutdownReboots(rest));
-    return [{ kind: "power", word: name, reboot }];
+    const restart = name === "shutdown" ? shutdownRestart(rest) : { reboot: name === "reboot" };
+    return [{ kind: "power", word: name, ...restart }];
   }
   if (name === "init" || name === "telinit") {
     const [level] = positionals(rest, NO_OPTS);
@@ -136,7 +149,10 @@ function classify(name: string, rest: string[], depth: number): Danger[] {
   }
   if (name === "systemctl") {
     const [verb, ...units] = positionals(rest, SYSTEMCTL_OPTS);
-    if (verb && SYSTEMCTL_POWER.has(verb)) return [{ kind: "power", word: `systemctl ${verb}`, reboot: verb === "reboot" }];
+    if (verb && SYSTEMCTL_POWER.has(verb)) {
+      const reboot = verb === "reboot" && !rest.some((a) => /^-(?!-).*?[HM]|^--(?:host|machine|root|when)(?:=|$)/.test(a));
+      return [{ kind: "power", word: `systemctl ${verb}`, reboot, firmware: reboot && rest.includes("--firmware-setup") }];
+    }
     if (verb && SYSTEMCTL_STARTERS.has(verb)) {
       // isolate 会给不带后缀的名字补上 .target
       const unit = units.find((u) => POWER_TARGETS.has(verb === "isolate" && !u.includes(".") ? `${u}.target` : u));
@@ -258,13 +274,20 @@ export function findPwshDangers(cmd: string, depth = 0): Danger[] {
     if (i >= words.length) continue;
     const name = baseName(words[i]);
     const rest = words.slice(i + 1);
-    if (PS_POWER.has(name)) found.push({ kind: "power", word: words[i] });
-    else if (PS_PKG.has(name)) found.push({ kind: "pkg", word: words[i] });
+    if (PS_POWER.has(name)) {
+      const reboot = name === "restart-computer" && (rest.length === 0 ||
+        (rest.length === 1 && /^-force(?::\$(?:true|false))?$/i.test(rest[0])));
+      found.push({ kind: "power", word: words[i], reboot });
+    } else if (PS_PKG.has(name)) found.push({ kind: "pkg", word: words[i] });
     else if (name === "invoke-expression" || name === "iex") {
       // 去掉指明字符串的 -Command（或它的前缀写法）。
       const expr = rest.filter((a) => !(a.length > 1 && "-command".startsWith(a.toLowerCase())));
       if (depth < 3) found.push(...findPwshDangers(expr.join(" "), depth + 1));
     } else found.push(...classify(name, rest, depth));
+  }
+  // 管道可以传入 ComputerName，递归解析出来的 Restart-Computer 也不能断定目标是本机。
+  if (cmd.includes("|")) {
+    for (const d of found) if (baseName(d.word) === "restart-computer") d.reboot = false;
   }
   return found;
 }
