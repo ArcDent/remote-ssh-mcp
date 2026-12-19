@@ -8,6 +8,7 @@
 - 一次调用同时跑几条互不依赖的命令，或在几台主机上同时跑同一条命令，结果按标签分段返回。
 - 脚本和数据经标准输入传过去，在容器里跑命令，在 Windows 主机上跑 PowerShell，都不需要 agent 自己处理多层引号。
 - 写远端文件或只改其中几处，覆盖前自动备份到 `~/ops-backups/`；写完可以接着跑一条命令，比如检查语法再重载服务，命令失败就放回原文件。
+- 在 Claude Code 里装上配套插件，自带的 Read、Edit、Write 就能直接读写主机上的文件，不用先拉到本机。
 - 把一台主机上命令的输出直接接到另一台主机的命令上，或把本机文件推到主机上，数据不落本机磁盘。
 - 非 root 账号也能以 root 身份运行命令，sudo 要密码时可由服务从密码文件读取，或由 agent 传入。
 - 输出里的密码、token 默认打码。
@@ -96,6 +97,22 @@ npm run call -- exec '{"host":"web1","cmds":{"disk":"df -h / | tail -1","load":"
  03:49:36 up 10 days,  3:55,  0 user,  load average: 0.00, 0.02, 0.00
 == bad exit=3
 ```
+
+## Claude Code 插件：直接改主机上的文件
+
+装上插件后，跟 Claude 说「把 web1 上 /etc/nginx/nginx.conf 的端口改成 8080」，它会用自带的 Read 和 Edit 直接改那台主机上的文件，本机不产生副本。
+
+```sh
+claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
+```
+
+| 要求 | 说明 |
+|---|---|
+| 客户端 | 只支持 Claude Code，2.1.352 或更新 |
+| 本服务 | 0.4.0 之后的版本，在 Claude Code 里的名字要叫 `remote-ssh` |
+| 主机 | Linux，别名在 `~/.ssh/config` 里 |
+
+路径写法、权限设置和限制见 [claude-plugin/README.md](claude-plugin/README.md)。
 
 ## 配置
 
