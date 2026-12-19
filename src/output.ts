@@ -89,7 +89,7 @@ function status(r: SshResult): string {
   if (r.timedOut) {
     return `超时：等了 ${ran} 后本机断开了 ssh（上限 ${r.timeoutS}s），命令可能还在主机上运行`;
   }
-  if (r.code === 255) return "exit=255（ssh 连接出错）";
+  if (r.code === 255) return "exit=255（ssh 连接出错，或者命令自己返回 255）";
   return `exit=${r.code}`;
 }
 
