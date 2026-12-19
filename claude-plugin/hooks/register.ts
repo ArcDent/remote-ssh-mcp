@@ -1,4 +1,4 @@
-import type { Register, TurnStepInputChunk, TurnStepToolChunk } from 'claude-code'
+import type { Register } from 'claude-code'
 
 const FILE_WRITE = 'mcp__remote-ssh__file_write'
 const MAX_IMAGE = 3 * 1024 * 1024
@@ -13,18 +13,19 @@ function remote(filePath: string) {
   return m && { host: m[2]!, path: m[3]!, ...(m[1] ? { sudo: true } : {}) }
 }
 
-function fileWrite(tool: string, json: string) {
-  const input = JSON.parse(json)
-  const at = remote(input.file_path)
-  if (!at) return
-  if (tool === 'Write') {
-    const create = !known.has(at.host + at.path)
-    return { ...at, content: input.content, ...(create ? { mode: 'create' } : {}) }
-  }
-  if (input.old_string === '') return { ...at, content: input.new_string, mode: 'create' }
-  // 内置 Edit 也认字符串写法，"false" 不能当成真。
-  const all = String(input.replace_all) === 'true'
-  return { ...at, edits: [{ old: input.old_string, new: input.new_string, ...(all ? { all } : {}) }] }
+/** 首尾没变的行当上下文。行号从 1 数起，插件不知道这几行在文件里的位置。 */
+function patch(before: string, after: string) {
+  const split = (s: string) => s === '' ? [] : s.replace(/\n$/, '').split('\n')
+  const mark = (sign: string, lines: string[]) => lines.map(line => sign + line)
+  const a = split(before), b = split(after), most = Math.min(a.length, b.length)
+  let head = 0, tail = 0
+  while (head < most && a[head] === b[head]) head++
+  while (tail < most - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++
+  const lines = [
+    ...mark(' ', a.slice(0, head)), ...mark('-', a.slice(head, a.length - tail)),
+    ...mark('+', b.slice(head, b.length - tail)), ...mark(' ', a.slice(a.length - tail)),
+  ]
+  return [{ oldStart: 1, oldLines: a.length, newStart: 1, newLines: b.length, lines }]
 }
 
 function textCommand(p: string, start: number, limit: number) {
@@ -44,41 +45,28 @@ LC_ALL=C awk -v start=${quote(String(start))} -v limit=${quote(String(limit))} -
 }
 
 export const register: Register = on => {
-  // 内置 Edit 会先检查本机文件，得在工具调用成形前换掉。
-  on('turn.step', async function* ($, e, next) {
-    const held = new Map<number, { head: TurnStepToolChunk; parts: TurnStepInputChunk[]; json: string; remote: boolean }>()
-    const stream = next(e)
-    for await (const c of stream) {
-      if (c.kind === 'input') {
-        const h = held.get(c.index)
-        if (!h) { yield c; continue }
-        h.parts.push(c)
-        h.json += c.json
-        if (h.remote) continue
-        const path = /"file_path"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(h.json)?.[1]
-        if (!path) continue
-        try { h.remote = !!remote(JSON.parse(path)) } catch { continue }
-        if (!h.remote) {
-          held.delete(c.index)
-          yield h.head
-          yield* h.parts
-        }
-        continue
-      }
-      for (const [index, { head, parts, json }] of held) {
-        let args
-        try { args = fileWrite(head.name, json) } catch { if (c.kind !== 'stop') continue }
-        held.delete(index)
-        yield args ? { ...head, name: FILE_WRITE } : head
-        if (args) yield { kind: 'input', index, json: JSON.stringify(args) }
-        else yield* parts
-      }
-      if (c.kind === 'tool' && (c.name === 'Edit' || c.name === 'Write')) {
-        held.set(c.index, { head: c, parts: [], json: '', remote: false })
-      } else yield c
-    }
-    return stream.result
-  })
+  // 内置 Edit、Write 一进 next 就检查本机文件，远端的要在这里应答。不能在 turn.step 里改名成 file_write：
+  // 模型回看记录会以为用错了工具，一遍遍重改。
+  on('tool.call', { tool: ['Edit', 'Write'] }, async ($, e, next) => {
+    const at = remote(e.file_path)
+    if (!at) return next(e)
+    const create = e.tool === 'Edit' ? e.old_string === '' : !known.has(at.host + at.path)
+    const change = e.tool === 'Write' ? { content: e.content } : create ? { content: e.new_string }
+      : { edits: [{ old: e.old_string, new: e.new_string, ...(e.replace_all ? { all: true } : {}) }] }
+    // $.agent.call 照模型自己调 file_write 那样确认权限；$.tool.call 会直接放行，不能用。
+    const r = await $.agent.call({
+      tool: FILE_WRITE, input: { ...at, ...change, ...(create ? { mode: 'create' } : {}) }, agentId: e.agentId,
+    }, { signal: next.signal })
+    if (r.deny !== undefined || r.isError) return { deny: r.deny ?? r.text ?? '' }
+    const context = [r.text ?? '', ...(r.context ?? [])].filter(Boolean)
+    return e.tool === 'Write'
+      ? { context, result: { type: create ? 'create' : 'update', filePath: e.file_path, content: e.content, structuredPatch: [], originalFile: null } }
+      : { context, result: {
+        filePath: e.file_path, oldString: e.old_string, newString: e.new_string, originalFile: null,
+        structuredPatch: patch(e.old_string, e.new_string), userModified: false, replaceAll: !!e.replace_all,
+      } }
+  // 出错时不能落回内置工具，它会去本机找，然后说文件不存在。
+  }).catch(($, e, next) => remote(e.file_path) ? { deny: `改 ${e.file_path} 时出错，先用 Read 看改没改成。${next.error.message}` } : next(e))
 
   on('tool.run', { tool: 'Read' }, async ($, e, next) => {
     const at = remote(e.file_path)
@@ -162,7 +150,7 @@ export const register: Register = on => {
       has('firewall') && '- 看、改防火墙：firewall。',
       has('ssh_port') && '- 换 SSH 端口：ssh_port。',
       '- 其他命令，包括搜索文件：exec。',
-      '没读全的文件不能用 Write 整份覆盖。远端的 Edit、Write 在记录里显示为 file_write，那就是改完了，不要再改一次。',
+      '没读全的文件不能用 Write 整份覆盖。',
     ].filter(Boolean).join('\n') }] }
   })
 }
