@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync, realpathSync, symlinkSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { assertHost, listHosts } from "../src/hosts.js";
+import { aliasesAt, assertHost, endpoint, listHosts, planAliasPort } from "../src/hosts.js";
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "ssh-mcp-hosts-"));
@@ -53,5 +53,34 @@ describe("assertHost", () => {
     for (const bad of ["1.2.3.4", "root@10.0.0.10", "*", "-oProxyCommand=x", "web-1"]) {
       expect(() => assertHost(bad, config)).toThrow(/未知主机.*web1/);
     }
+  });
+});
+
+describe("planAliasPort", () => {
+  it("只改同机同端口的两个别名，保留缩进、注释和软链目标", () => {
+    const { dir, config } = fixture();
+    const target = join(dir, "target");
+    symlinkSync(target, join(dir, "link"));
+    writeFileSync(target, "Host a\n\tHostName localhost\n\tPort = 22 # keep\n");
+    const before = `Include ${dir}/link\r\nHost b\r\n  HostName localhost\r\nHost c\r\n  HostName localhost\r\n  Port 33`;
+    writeFileSync(config, before);
+    const aliases = aliasesAt(endpoint("a", config), config);
+    expect(aliases).toEqual(["a", "b"]);
+    const plan = planAliasPort(aliases, 2222, config);
+    expect(plan.get(realpathSync(target))).toBe("Host a\n\tHostName localhost\n\tPort = 2222 # keep\n");
+    expect(plan.get(realpathSync(config))).toBe(before.replace("Host b", "Host b\r\n  Port 2222"));
+    expect(readFileSync(config, "utf8")).toBe(before);
+  });
+
+  it.each(["ProxyJump", "ProxyCommand"])("同地址同端口也要区分 %s", (option) => {
+    const { config } = fixture();
+    writeFileSync(config, `Host a b\n ${option} gateway1\nHost c\n ${option} gateway2\nHost *\n HostName 10.0.0.1\n`);
+    expect(aliasesAt(endpoint("a", config), config)).toEqual(["a", "b"]);
+  });
+
+  it.each(["a b", "a *.lan"])("拒绝共用的 Host %s", (names) => {
+    const { config } = fixture();
+    writeFileSync(config, `Host ${names}\n`);
+    expect(() => planAliasPort(["a"], 2222, config)).toThrow("单独");
   });
 });

@@ -11,6 +11,7 @@
 - 把一台主机上命令的输出直接接到另一台主机的命令上，或把本机文件推到主机上，数据不落本机磁盘。
 - 非 root 账号也能以 root 身份运行命令，sudo 要密码时可由服务从密码文件读取，或由 agent 传入。
 - 输出里的密码、token 默认打码。
+- 改 nftables 防火墙规则、换 SSH 端口。改之前先在主机上挂好定时还原，从本机重新登录成功才保留改动，登录不上就自动还原。
 - 重启关机、装包卸包这类危险命令默认拦下，并提示 agent 让用户手动执行；开了 `reboot` 工具时，普通重启和重启进 BIOS 都会提示 agent 改用它。
 
 ## 工具一览
@@ -22,9 +23,17 @@
 | `pipe` | 在主机之间搬数据，或把本机文件推到主机上 | 是 |
 | `xui_api` | 调用 x-ui / 3x-ui 面板接口 | 否 |
 | `reboot` | 重启 Linux 或 Windows 主机并等它回来，也能重启进 BIOS 设置 | 否 |
+| `firewall` | 查看、修改 Linux 主机的 nftables 防火墙规则 | 否 |
+| `ssh_port` | 换 Linux 主机的 SSH 端口，本机 ssh config 一起改好 | 否 |
 | `cf_api` | 从本机调用 Cloudflare API | 否 |
 
-默认不出现的工具，要用时在环境变量 `SSH_MCP_TOOLS` 里写上，如 `exec,file_write,pipe,xui_api`。
+默认不出现的工具，要用时在环境变量 `SSH_MCP_TOOLS` 里写上，如 `exec,file_write,pipe,xui_api`。多开几个占不占上下文，看客户端：
+
+| 客户端 | 加载方式 | 建议 |
+|---|---|---|
+| Claude Code | 开场只加载工具名，用到时才加载说明 | 可以都开 |
+| Codex | 一开场就加载全部已开工具的说明 | 只开用得到的 |
+
 每个工具的参数、例子和返回格式见 [docs/tools.md](docs/tools.md)。
 
 ## 适用范围
@@ -94,7 +103,7 @@ npm run call -- exec '{"host":"web1","cmds":{"disk":"df -h / | tail -1","load":"
 
 | 环境变量 | 说明 |
 | --- | --- |
-| `SSH_MCP_TOOLS` | 默认不设，只暴露 `exec`、`file_write` 和 `pipe`。设了就只暴露列出的工具（逗号分隔，`exec` 总在），如 `exec,file_write,pipe,xui_api`；设为 `all` 暴露全部 6 个。 |
+| `SSH_MCP_TOOLS` | 默认不设，只暴露 `exec`、`file_write` 和 `pipe`。设了就只暴露列出的工具（逗号分隔，`exec` 总在），如 `exec,file_write,pipe,xui_api`；设为 `all` 暴露全部 8 个。 |
 | `SSH_MCP_CF_TOKEN_DIR` | `cf_api` 读令牌的目录，放法见 [docs/tools.md](docs/tools.md#cf_api) 的「cf_api」一节。 |
 | `SSH_MCP_SUDO_PW_DIR` | 存放各主机 sudo 密码文件的目录，放法见 [docs/tools.md](docs/tools.md#以-root-身份运行) 的「以 root 身份运行」一节。 |
 | `SSH_MCP_HOST_SHELLS` | 主机的默认 shell，逗号分隔的 `别名=shell`，如 `arcwin=powershell`。`exec` 的说明里会在这些主机名后标出 shell，不传 `shell` 时就用它。 |
