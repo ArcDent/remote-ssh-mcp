@@ -141,6 +141,8 @@ npm run call -- exec '{"host":"web1","cmd":"uptime"}'
 
 `npm run call` 用来在本地直接调用工具，运行前要先 `npm run build`。
 
+发版只需要建 tag 并推送，比如 `git tag v0.5.0 && git push origin v0.5.0`。测试通过后会自动发到 npm 和 GitHub Release，版本号取自 tag，`package.json` 里的 `0.0.0-dev` 不用改。
+
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。
