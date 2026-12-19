@@ -18,7 +18,7 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 ## 用法
 
-直接说要改哪台主机的哪个文件就行，比如「把 web1 上 /etc/nginx/nginx.conf 的端口改成 8080」。Claude 会自己换成下面的路径，你也可以直接写：
+直接说要改哪台主机的哪个文件就行，比如「把 web1 上 /etc/nginx/nginx.conf 的端口改成 8080」。Claude 会自己换成下面的路径，你也可以直接写。会话一开场，插件就把这些路径和 remote-ssh 各工具的用途告诉模型，你的 `CLAUDE.md` 里不用再写。
 
 | 情况 | 路径 |
 |---|---|

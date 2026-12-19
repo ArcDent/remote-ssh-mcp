@@ -128,7 +128,7 @@ const number = z.number().int().min(1).max(65535).optional();
 const inputSchema = { host: hostArg, port: number.describe("要加的新端口"), retire: number.describe("要关掉的旧端口"), ...sudoArgs };
 export function registerSshPort(server: McpServer, on: ToolFilter) {
   if (on("ssh_port")) server.registerTool("ssh_port", {
-    description: "换 Linux 主机的 SSH 端口，分两次调用。先传 port：sshd、防火墙、fail2ban 加上新端口，登录成功后把本机 ~/.ssh/config 改过去，旧端口仍开着。其他客户端都换好后再传 retire 关掉旧端口。登录不上自动还原。有云防火墙的要用户先放行新端口。sudo、pswd 同 exec。",
+    description: "换 Linux 主机的 SSH 端口，分两次调用。先传 port：sshd、防火墙、fail2ban 加上新端口，登录成功后把本机 ~/.ssh/config 改过去，旧端口仍开着。其他客户端都换好后再传 retire 关掉旧端口。要换回去就再传一次 port，填原来的端口。登录不上自动还原。有云防火墙的要用户先放行新端口。sudo、pswd 同 exec。",
     inputSchema,
   }, (args, extra) => sshPort(args, extra));
 }
@@ -136,7 +136,7 @@ export function registerSshPort(server: McpServer, on: ToolFilter) {
 export async function sshPort({ host, port, retire, sudo, pswd }: z.infer<z.ZodObject<typeof inputSchema>>,
   extra?: ToolExtra, configPath?: string, home = homedir()) {
   const refuse = (msg: string) => text(`${redact(msg)}主机没有改动。`, true);
-  if ((port === undefined) === (retire === undefined)) return refuse("port 和 retire 必须且只能传一个。");
+  if ((port === undefined) === (retire === undefined)) return refuse("port 和 retire 必须且只能传一个。要换回原来的端口也分两次：先传 port，再传 retire。");
   let hostname: string, old: number, aliases: string[];
   try {
     assertHost(host, configPath);
@@ -144,7 +144,7 @@ export async function sshPort({ host, port, retire, sudo, pswd }: z.infer<z.ZodO
     ({ hostname, port: old } = at);
     if (port === old) return text(`${host} 现在用的就是端口 ${port}，没有改动。`);
     aliases = aliasesAt({ ...at, port: retire ?? old }, configPath);
-    if (retire && aliases.length) return refuse(`请先把还在用 ${retire} 的别名换到新端口：${aliases.join("、")}。`);
+    if (retire && aliases.length) return refuse(`这些别名还在用 ${retire}：${aliases.join("、")}。请先传 port，把它们换到要留下的端口。`);
     if (port) planAliasPort(aliases, port, configPath);
   } catch (e) { return refuse(`请检查本机 ssh config。${(e as Error).message}`); }
 

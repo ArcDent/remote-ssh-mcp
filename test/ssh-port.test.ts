@@ -118,6 +118,7 @@ it.each([0, 255])("等主机时 config 被另一次调用改过，两边的改�
 it("还有别名使用旧端口时拒绝关闭", async () => {
   const r = await sshPort({ host: "a", retire: 22 }, undefined, config, dir);
   expect(r.isError).toBe(true);
+  expect(r.content[0]).toMatchObject({ text: expect.stringContaining("请先传 port") });
   expect(raw).not.toHaveBeenCalled();
 });
 

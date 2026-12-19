@@ -65,7 +65,7 @@ describe("formatResult", () => {
     });
     const r = formatResult({ code: 255, stdout: "", stderr: "Connection refused\n", timedOut: false, timeoutS: 60 });
     expect(r.isError).toBe(true);
-    expect(r.content[0]).toMatchObject({ text: expect.stringContaining("ssh 连接出错") });
+    expect(r.content[0]).toMatchObject({ text: expect.stringContaining("ssh 连接出错，或者命令自己返回 255") });
   });
 });
 

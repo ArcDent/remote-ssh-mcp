@@ -99,13 +99,24 @@ test('Read 区分目录、行太长和命令失败，保留错误输出，出错
   for (output of ['exit=1\n[stderr]\nmissing', 'exit=0\n欢迎登录\n1 1\na']) {
     expect((await $.tool.run(read)).deny).toBe(`读不到 web:/a。${output}`)
   }
+  output = 'exit=1\n[stderr]\nPermission denied'
+  expect((await $.tool.run(read)).deny).toContain('要 root 权限就读 /ssh-sudo/web/a。')
   output = ''
   expect((await $.tool.run(read)).deny).toContain('读不到 /ssh/web/a。')
 })
 
-test('只有提供 file_write 时才追加路径提示', async ($, on) => {
-  on('prompt.compose', () => ({ sections: [] }))
-  const facts = { model: 'test', promptModel: 'test', surfaces: [], outputStyle: null, traits: [] }
-  expect((await $.prompt.compose({ ...facts, tools: ['Read'] })).sections).toEqual([])
-  expect((await $.prompt.compose({ ...facts, tools: [target] })).sections).toMatchObject([{ id: 'remote-files:paths', scope: 'session' }])
+test('连上并开了 file_write 才注入说明，只列开着的工具', async ($, on) => {
+  let isConnected = true, names = [target, 'mcp__remote-ssh__reboot']
+  on('prompt.context', ($, e) => ({ blocks: e.blocks }))
+  on('mcp.connect', () => ({ value: isConnected ? { isConnected, server: 'remote-ssh' } : { isConnected, reason: 'failed', message: '' } }))
+  on('tool.list', () => ({ value: names.map(name => ({ name })) }))
+  const blocks = async () => (await $.prompt.context({ blocks: [] })).blocks
+  const [block] = await blocks()
+  expect(block!.text).toContain('/ssh-sudo/<别名>/')
+  expect(block!.text).toContain('：reboot。')
+  expect(block!.text).not.toContain('ssh_port')
+  names = ['mcp__remote-ssh__exec']
+  expect(await blocks()).toEqual([])
+  isConnected = false
+  expect(await blocks()).toEqual([])
 })
