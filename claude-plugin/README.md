@@ -32,7 +32,7 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 | Edit | 只改其中几处，支持 `replace_all`，文件最大 1 MB |
 | Write | 新建文件，或整份覆盖这次会话里读全过、写过的文件；没读全的已有文件会被拒绝 |
 
-对话记录里，远端的 Edit 和 Write 显示为 `remote-ssh` 的 `file_write`，确认框里能看到主机、路径和改动内容。
+对话记录里显示的就是 Edit、Write 和改动内容，行号从 1 数起，不是文件里的真实行号。确认框里显示的是 `remote-ssh` 的 `file_write`，能看到主机、路径和改动内容。
 
 ## 权限
 
@@ -51,6 +51,7 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 - Grep、Glob 不认这种路径，搜索用 `exec` 跑 `grep`、`find`。
 - 只支持 Linux 主机和 Claude Code。本机只在 macOS 上试过。
+- 确认写入时，选 Yes 再按 Tab 附带的留言，模型收不到，选 No 附带的能收到。要补充要求就用 No，或者直接发消息。
 - `/rewind` 不会还原主机上的文件，要还原就用主机上 `~/ops-backups/` 里的备份。
 - 读出来有内容被打码的文件，或者不是 UTF-8 编码的文件，不能用 Write 整份覆盖。前一种用 Edit 改其中几处，后一种用 `exec` 处理。
 - sudo 要密码的主机，先按 [docs/tools.md](../docs/tools.md#以-root-身份运行) 存好密码，`/ssh-sudo/` 才能用。
