@@ -1,4 +1,4 @@
-# 推送 v 开头的 tag（如 v0.2.0）时：跑测试，发布到 npm，再建 GitHub Release
+# 推送 v 开头的 tag（如 v0.5.0）时：按 tag 写版本号，构建测试，发布到 npm，再建 GitHub Release
 name: Release
 
 on:
@@ -6,42 +6,71 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+# 同时只跑一次发布；又推了 tag 时，取消还没跑完的那次
+concurrency:
+  group: release
+  cancel-in-progress: true
 
 jobs:
-  release:
+  # 依赖包的代码只在这一段运行，这一段没有发布权限
+  build:
+    name: 构建和测试
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24
 
-      # tag 必须和 package.json 的版本号一致，防止忘了改版本号就打 tag
-      - name: 核对版本号
-        run: |
-          pkg="v$(node -p "require('./package.json').version")"
-          if [ "$pkg" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag 是 $GITHUB_REF_NAME，package.json 却是 $pkg"
-            exit 1
-          fi
+      # package.json 里的版本号只是占位，发布的版本以 tag 为准；tag 不是完整的版本号就在这里停下
+      - name: 按 tag 写版本号
+        run: npm version "$GITHUB_REF_NAME" --no-git-tag-version
 
       # npm ci 会顺带执行 prepare，也就是构建
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm pack
 
-      - name: 发布到 npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: "*.tgz"
 
-      - name: 建 GitHub Release 并附上安装包
-        run: |
-          npm pack
-          gh release create "$GITHUB_REF_NAME" --generate-notes *.tgz
+  npm:
+    name: 发布到 npm
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # npm 靠它认出这个流程。npm 那边登记的是本仓库的 release.yml，文件改名要重新登记
+    steps:
+      # 这样发布要 npm 11.5.1 以上，Node 24 自带的够新
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+
+      - run: npm publish ./*.tgz --access public
+
+  # 单独一段：建 Release 出错时只重跑这一段，不会再发一次 npm
+  github-release:
+    name: 建 GitHub Release
+    needs: npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+
+      - run: gh release create "$GITHUB_REF_NAME" ./*.tgz --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

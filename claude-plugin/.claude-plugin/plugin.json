@@ -1,0 +1,8 @@
+{
+  "name": "remote-files",
+  "description": "在 Claude Code 里用 Read、Edit、Write 直接读写 ~/.ssh/config 里那些主机上的文件，本机不落文件",
+  "author": { "name": "ArcDent" },
+  "license": "MIT",
+  "repository": "https://github.com/ArcDent/remote-ssh-mcp",
+  "engines": { "claude-code": ">=2.1.352" }
+}

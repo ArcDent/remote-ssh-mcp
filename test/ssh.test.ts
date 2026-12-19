@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -20,12 +20,14 @@ const fakeSsh = vi.hoisted(() => ({
   stdins: [] as Promise<Buffer>[],
   queue: [] as (string | Buffer)[],
   stdout: "",
+  inspect: undefined as ((args: string[]) => void) | undefined,
 }));
 vi.mock("node:child_process", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:child_process")>();
   return {
     ...real,
     spawn: (cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+      fakeSsh.inspect?.(args);
       fakeSsh.calls.push([cmd, ...args]);
       fakeSsh.envs.push(opts?.env);
       const askpass = opts?.env?.SSH_ASKPASS;
@@ -123,6 +125,31 @@ describe("connArgs", () => {
     expect(() => connArgs("t", { identity: join(dir, "none") }, config)).toThrow(/不是本机上的文件/);
   });
 
+  it("ssh -G 只列出指定密钥，跳板仍读原配置，调用后删除临时配置", async () => {
+    const source = join(dir, "identity-config");
+    writeFileSync(source, `Host t\n IdentityFile ${dir}/old\n CertificateFile ${dir}/cert\n IdentityAgent "${dir}/Group Containers/agent.sock"\n ControlPath "${dir}/shared sockets/%C"\n ProxyJump j\nHost j\n HostName localhost\n IdentityFile ${dir}/jump\n`);
+    let file = "";
+    fakeSsh.inspect = (args) => {
+      file = args[args.indexOf("-F") + 1];
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      const config = (opts: string[]) => {
+        const r = spawnSync("ssh", ["-G", ...opts], { encoding: "utf8" });
+        expect(r.status, r.stderr).toBe(0);
+        return r.stdout;
+      };
+      const target = config(args.slice(0, -1));
+      expect(target).toContain(`identityagent ${dir}/Group Containers/agent.sock`);
+      expect(readFileSync(file, "utf8")).toContain(`controlpath "${dir}/shared sockets/`);
+      expect(target.match(/^(identityfile|certificatefile) .*$/gm)).toEqual([`identityfile ${key}`]);
+      expect(target).toContain("proxyjump j");
+      expect(config(["-F", file, "j"])).toContain(`identityfile ${dir}/jump`);
+    };
+    try { await runSsh("t", "true", { conn: connArgs("t", { identity: key }, source) }); }
+    finally { fakeSsh.inspect = undefined; }
+    expect(file).not.toBe("");
+    expect(existsSync(file)).toBe(false);
+  });
+
   it("改 HostName 时要求对端主机密钥和别名原来的记录一致，没有记录就拒绝", () => {
     expect(() => connArgs("t", { hostname: "100.64.0.2" }, config)).toThrow(/known_hosts 里没有「t」的主机密钥/);
     const pub = readFileSync(`${key}.pub`, "utf8").split(" ").slice(0, 2).join(" ");
@@ -141,6 +168,15 @@ describe("connArgs", () => {
     }
     expect(args).not.toContain("pw");
   });
+});
+
+it("同一个别名复用一条连接，别名不同就分开", async () => {
+  fakeSsh.calls.length = 0;
+  for (const host of ["cm-a", "cm-b", "cm-a"]) await runSsh(host, "true");
+  const paths = fakeSsh.calls.map((c) => c.find((a) => a.startsWith("ControlPath=")));
+  expect(paths[0]).toMatch(/%C$/);
+  expect(paths[2]).toBe(paths[0]);
+  expect(paths[1]).not.toBe(paths[0]);
 });
 
 describe("runSsh 带密码", () => {

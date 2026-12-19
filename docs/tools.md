@@ -5,7 +5,7 @@
 ## 返回内容
 
 - 每个工具的完整参数用 `npm run call -- --list --json` 查看
-- 除 `pipe` 和 `cf_api` 外，工具返回的第一行是 `exit=` 加退出码，后面是命令输出
+- `exec`、`file_write`、`xui_api` 返回的第一行是 `exit=` 加退出码，后面是命令输出；其余工具返回什么见各自一节
 - 输出太长时只保留开头和结尾，默认每路输出（标准输出、标准错误各算一路）最多 4000 字符，可用 `max_chars` 调整
 
 ## exec
@@ -36,8 +36,32 @@
 {"host":"web1","path":"/etc/nginx/nginx.conf","edits":[{"old":"listen 80;","new":"listen 8080;"}]}
 ```
 
-- 每个 `old` 的内容必须在文件里刚好出现一次，否则工具报错并写明出现了几次，文件不会被改动。
+- 每个 `old` 的内容必须在文件里刚好出现一次，否则工具报错并写明出现了几次，文件不会被改动。要把每一处都换掉，就在这一项里加 `"all": true`。
 - 工具在本机算好替换再写回，写之前核对文件在这期间没被改过，然后照常先备份、再整体替换。只支持 1 MB 以内的 UTF-8 文本文件。
+
+整份写时用 `mode` 选怎么写：
+
+| `mode` | 做什么 |
+|---|---|
+| `overwrite`（默认） | 覆盖，先备份旧文件 |
+| `create` | 只许新建，文件已经存在就报错，不改动 |
+| `append` | 追加到文件末尾 |
+
+写完要接着跑一条命令，比如检查语法再重载服务，就加 `after`：
+
+```json
+{"host":"web1","path":"/etc/nginx/nginx.conf","edits":[{"old":"listen 80;","new":"listen 8080;"}],"after":"nginx -t && systemctl reload nginx"}
+```
+
+| 情况 | 结果 |
+|---|---|
+| `after` 退出码是 0 | 命令的输出放进结果 |
+| `after` 退出码不是 0 | 放回原文件，原来没有这个文件就删掉新写的，再把命令跑一次让旧内容重新生效，然后报错 |
+| `after` 跑了 300 秒还没结束 | 停掉命令，放回原文件，然后报错。新内容可能已经被服务加载，要自己检查 |
+| `after` 是重启、装包这类危险命令 | 和 `exec` 一样拦下，文件不会被改动 |
+| 和 `mode: append` 一起传 | 直接报错，文件不会被改动 |
+
+改 sshd 配置和防火墙不要用 `after`，登录断掉后它放不回来；换端口用 `ssh_port`，改防火墙用 `firewall`。
 
 ## pipe
 
@@ -97,6 +121,82 @@
 - 开了 `reboot` 时，`exec`、`pipe` 拦下 `systemctl reboot --firmware-setup` 或 `shutdown /r /fw` 会提示改用 `reboot` 并带 `firmware_setup: true`。
 - 延时重启如 Linux 的 `shutdown -r +5` 或 Windows `/t` 超过 30 秒，重启别的机器如带 `/m` 的 `shutdown`、带 `-H` 或 `-M` 的 `systemctl`、带别的参数或经管道传入主机名的 `Restart-Computer`，以及取消重启的 `shutdown /a`，仍然照原来的提示拦下。
 
+## firewall
+
+默认不出现，在 `SSH_MCP_TOOLS` 里写上 `firewall` 才能用。只支持用 nftables 的 Linux 主机，只管 `/etc/nftables.conf` 里自己的 `table inet filter`，docker 和 fail2ban 的规则不会动到。
+
+| 传什么 | 做什么 | 例子 |
+|---|---|---|
+| 只传 `host` | 只看不改：返回规则文件、运行中的规则和文件是否一致、对外监听的端口和进程 | `{"host":"web1","sudo":true}` |
+| `edits` | 改其中几处，写法同 `file_write` | `{"host":"web1","sudo":true,"edits":[{"old":"tcp dport 443 accept","new":"tcp dport { 443, 8443 } accept"}]}` |
+| `content` | 换成整份规则。主机原来没有防火墙时也用它，装好后设成开机加载 | 规则写法见下面 |
+
+整份规则的开头要先建表再清空自己这张表，不要写 `flush ruleset`：
+
+```text
+table inet filter
+flush table inet filter
+table inet filter {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+    iif lo accept
+    meta l4proto { icmp, ipv6-icmp } accept
+    tcp dport { 22, 80, 443 } accept
+  }
+}
+```
+
+修改时先让新规则在运行中生效，再从本机重新登录一次，登录成功才写进文件。旧文件备份在主机的 `~/ops-backups/<日期>-firewall/`。
+
+| 情况 | 结果 |
+|---|---|
+| 新规则把 SSH 挡住了，重新登录不上 | 自动还原，文件没有改 |
+| 改到一半断网、客户端取消或本机关机 | 主机在 300 秒内自己还原 |
+| 运行中的规则和文件不一致 | 直接报错并列出差异，不改。多半是有人加了临时规则，重新加载会冲掉它，先写进文件或删掉 |
+| 新规则有语法错误、动到别的表，或者写了 `flush ruleset` | 直接报错，不改 |
+| 新规则开头漏了 `flush table inet filter` | 直接报错，不改。漏了它，以后重新加载时新旧规则会叠在一起 |
+| 规则按网卡名写了 `iif`、`oif`，`lo` 除外 | 直接报错，不改。改成 `iifname`、`oifname` |
+| 规则文件刚被别的操作改过 | 直接报错，不改，重试一次就行 |
+| 上一次改动还没结束 | 直接报错，不改，最多等 300 秒再试 |
+| 主机启用了 firewalld 或 ufw | 直接报错，不改，提示用 `exec` 跑 `firewall-cmd` 或 `ufw` |
+| 主机没装 nftables | 直接报错，不改 |
+
+- 带 `dynamic` 的集合会自己增加元素，比如按来源限速用的，运行中的规则总和文件对不上，工具改不了。
+- 云防火墙和安全组管不到，要在云控制台另外放行。
+- docker 用 `-p` 发布的端口不受 `input` 规则限制；要收口就让容器只绑 `127.0.0.1`。
+- `sudo`、`pswd` 的用法同 `exec`，不支持 `conn`。
+
+## ssh_port
+
+默认不出现，在 `SSH_MCP_TOOLS` 里写上 `ssh_port` 才能用。只支持用 systemd 的 Linux 主机。换一次端口分两次调用，`port` 和 `retire` 每次只传一个：
+
+| 顺序 | 例子 | 做什么 |
+|---|---|---|
+| 先加新端口 | `{"host":"web1","port":28437,"sudo":true}` | sshd、防火墙和 fail2ban 加上新端口，从本机登录成功后改本机 `~/.ssh/config`，同一台主机的别名一起改。旧端口仍开着 |
+| 再关旧端口 | `{"host":"web1","retire":22,"sudo":true}` | 其他机器和客户端都换到新端口后再调用。关掉旧端口，再按别名登录一次 |
+
+| 情况 | 结果 |
+|---|---|
+| 新端口登录不上，或被别的程序占着 | 自动还原成改之前的样子，本机 config 不动 |
+| 云防火墙没放行新端口 | 报超时并还原；先去云控制台放行，再重试 |
+| 改到一半断网、客户端取消或本机关机 | 主机在 300 秒内自己还原 |
+| 主机已经换好，本机 config 没改成 | 新旧端口都开着，报错写明原因；处理后用同样的参数重跑，会接着做完 |
+| 上一次改动还没结束 | 直接报错，不改，过 5 分钟再试 |
+| 关旧端口时，本机还有别名在用它 | 直接报错并列出这些别名，不改 |
+| 别名和别的名字写在同一行 `Host` 里 | 直接报错，不改；先把它单独写成一段 |
+| 别名的端口不是 sshd 自己监听的，前面有转发 | 直接报错，不改 |
+| 主机用 `ssh.socket` 启动 sshd | 直接报错，不改，并提示怎么换成 `ssh.service` |
+| 运行中的防火墙规则和文件不一致 | 直接报错，不改，同 `firewall` |
+| 主机启用了 firewalld、ufw 或 SELinux | 工具不改它们。先自己放行新端口，否则会报错并还原 |
+
+- 防火墙只改入站规则里单独写着旧端口的地方，没有 `hook` 的自定义链也算；来源限制照旧，出站和转发规则不动。
+- fail2ban 跟着改，结果里写的是它实际守着的端口。没有包含新端口时会提醒你检查。
+- 连着同一个地址、端口和跳板的别名才会一起改。用别的地址连同一台机器的别名要自己改，关旧端口之前先改好。
+- 改之前的文件备份在主机和本机的 `~/ops-backups/<日期>-ssh-port/`。
+- 其他机器和客户端里写着旧端口的配置要自己改。
+- `sudo`、`pswd` 的用法同 `exec`，不支持 `conn`。
+
 ## cf_api
 
 默认不出现，在 `SSH_MCP_TOOLS` 里写上 `cf_api` 才能用。请求直接从本机发往 Cloudflare，不经过 ssh。
@@ -127,7 +227,7 @@ chmod 600 ~/.config/remote-ssh-mcp/cloudflare/own
 
 ## 以 root 身份运行
 
-每个工具都能加 `sudo: true`，整条命令以 root 身份运行。密码按这个顺序取：调用时传了 `pswd` 就用 `pswd`；没传就用这台主机的密码文件；都没有就按免密 sudo 处理。密码一般填登录用户自己的，主机的 sudo 配置里设了 `rootpw` 时才填 root 的密码。
+除 `cf_api` 外每个工具都能加 `sudo: true`，整条命令以 root 身份运行。密码按这个顺序取：调用时传了 `pswd` 就用 `pswd`；没传就用这台主机的密码文件；都没有就按免密 sudo 处理。密码一般填登录用户自己的，主机的 sudo 配置里设了 `rootpw` 时才填 root 的密码。
 
 ```json
 {"host":"web1","cmd":"systemctl restart nginx","sudo":true,"pswd":"<登录用户的密码>"}
@@ -155,7 +255,7 @@ chmod 600 ~/.config/remote-ssh-mcp/sudo/web1
 | 密码文件权限不是 600 或 400 | 调用时报错并提示 `chmod 600` |
 | 非 root 登录，主机没装 sudo | 失败，`exit=127` |
 
-带 sudo 时家目录也换成 root 的，`file_write` 的自动备份随之存进 `/root/ops-backups/`。
+带 sudo 时家目录也换成 root 的，主机上的自动备份随之存进 `/root/ops-backups/`。
 
 - `pswd` 只能和 `sudo: true` 一起传。
 - `shell` 是 `pwsh` 或 `powershell` 时不能用 sudo。
@@ -166,7 +266,7 @@ chmod 600 ~/.config/remote-ssh-mcp/sudo/web1
 
 ## 单次改连接参数
 
-每个工具都能加 `conn`，只对这一次调用生效，`~/.ssh/config` 不用改。适合验证改过的端口、换过的密钥，或公网入口不通时改走内网地址：
+`exec`、`file_write`、`pipe`、`xui_api`、`reboot` 都能加 `conn`，只对这一次调用生效，`~/.ssh/config` 不用改。适合验证改过的端口、换过的密钥，或公网入口不通时改走内网地址：
 
 ```json
 {"host":"web1","conn":{"hostname":"100.64.0.2"},"cmd":"uptime"}

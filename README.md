@@ -7,10 +7,12 @@
 - 在 `~/.ssh/config` 里配好的任意主机上跑命令，结果直接返回给 agent。
 - 一次调用同时跑几条互不依赖的命令，或在几台主机上同时跑同一条命令，结果按标签分段返回。
 - 脚本和数据经标准输入传过去，在容器里跑命令，在 Windows 主机上跑 PowerShell，都不需要 agent 自己处理多层引号。
-- 写远端文件或只改其中几处，会覆盖前自动备份到 `~/ops-backups/`。
+- 写远端文件或只改其中几处，覆盖前自动备份到 `~/ops-backups/`；写完可以接着跑一条命令，比如检查语法再重载服务，命令失败就放回原文件。
+- 在 Claude Code 里装上配套插件，自带的 Read、Edit、Write 就能直接读写主机上的文件，不用先拉到本机。
 - 把一台主机上命令的输出直接接到另一台主机的命令上，或把本机文件推到主机上，数据不落本机磁盘。
 - 非 root 账号也能以 root 身份运行命令，sudo 要密码时可由服务从密码文件读取，或由 agent 传入。
 - 输出里的密码、token 默认打码。
+- 改 nftables 防火墙规则、换 SSH 端口。改之前先在主机上挂好定时还原，从本机重新登录成功才保留改动，登录不上就自动还原。
 - 重启关机、装包卸包这类危险命令默认拦下，并提示 agent 让用户手动执行；开了 `reboot` 工具时，普通重启和重启进 BIOS 都会提示 agent 改用它。
 
 ## 工具一览
@@ -22,9 +24,17 @@
 | `pipe` | 在主机之间搬数据，或把本机文件推到主机上 | 是 |
 | `xui_api` | 调用 x-ui / 3x-ui 面板接口 | 否 |
 | `reboot` | 重启 Linux 或 Windows 主机并等它回来，也能重启进 BIOS 设置 | 否 |
+| `firewall` | 查看、修改 Linux 主机的 nftables 防火墙规则 | 否 |
+| `ssh_port` | 换 Linux 主机的 SSH 端口，本机 ssh config 一起改好 | 否 |
 | `cf_api` | 从本机调用 Cloudflare API | 否 |
 
-默认不出现的工具，要用时在环境变量 `SSH_MCP_TOOLS` 里写上，如 `exec,file_write,pipe,xui_api`。
+默认不出现的工具，要用时在环境变量 `SSH_MCP_TOOLS` 里写上，如 `exec,file_write,pipe,xui_api`。多开几个占不占上下文，看客户端：
+
+| 客户端 | 加载方式 | 建议 |
+|---|---|---|
+| Claude Code | 开场只加载工具名，用到时才加载说明 | 可以都开 |
+| Codex | 一开场就加载全部已开工具的说明 | 只开用得到的 |
+
 每个工具的参数、例子和返回格式见 [docs/tools.md](docs/tools.md)。
 
 ## 适用范围
@@ -88,13 +98,29 @@ npm run call -- exec '{"host":"web1","cmds":{"disk":"df -h / | tail -1","load":"
 == bad exit=3
 ```
 
+## Claude Code 插件：直接改主机上的文件
+
+装上插件后，跟 Claude 说「把 web1 上 /etc/nginx/nginx.conf 的端口改成 8080」，它会用自带的 Read 和 Edit 直接改那台主机上的文件，本机不产生副本。
+
+```sh
+claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
+```
+
+| 要求 | 说明 |
+|---|---|
+| 客户端 | 只支持 Claude Code，2.1.352 或更新 |
+| 本服务 | 0.4.0 之后的版本，在 Claude Code 里的名字要叫 `remote-ssh` |
+| 主机 | Linux，别名在 `~/.ssh/config` 里 |
+
+路径写法、权限设置和限制见 [claude-plugin/README.md](claude-plugin/README.md)。
+
 ## 配置
 
 用环境变量配置，写在客户端配置的 `env` 里（Claude Code 用 `-e`）。
 
 | 环境变量 | 说明 |
 | --- | --- |
-| `SSH_MCP_TOOLS` | 默认不设，只暴露 `exec`、`file_write` 和 `pipe`。设了就只暴露列出的工具（逗号分隔，`exec` 总在），如 `exec,file_write,pipe,xui_api`；设为 `all` 暴露全部 6 个。 |
+| `SSH_MCP_TOOLS` | 默认不设，只暴露 `exec`、`file_write` 和 `pipe`。设了就只暴露列出的工具（逗号分隔，`exec` 总在），如 `exec,file_write,pipe,xui_api`；设为 `all` 暴露全部 8 个。 |
 | `SSH_MCP_CF_TOKEN_DIR` | `cf_api` 读令牌的目录，放法见 [docs/tools.md](docs/tools.md#cf_api) 的「cf_api」一节。 |
 | `SSH_MCP_SUDO_PW_DIR` | 存放各主机 sudo 密码文件的目录，放法见 [docs/tools.md](docs/tools.md#以-root-身份运行) 的「以 root 身份运行」一节。 |
 | `SSH_MCP_HOST_SHELLS` | 主机的默认 shell，逗号分隔的 `别名=shell`，如 `arcwin=powershell`。`exec` 的说明里会在这些主机名后标出 shell，不传 `shell` 时就用它。 |
@@ -114,6 +140,8 @@ npm run call -- exec '{"host":"web1","cmd":"uptime"}'
 ```
 
 `npm run call` 用来在本地直接调用工具，运行前要先 `npm run build`。
+
+发版只需要建 tag 并推送，比如 `git tag v0.5.0 && git push origin v0.5.0`。测试通过后会自动发到 npm 和 GitHub Release，版本号取自 tag，`package.json` 里的 `0.0.0-dev` 不用改。
 
 ## 许可证
 

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:f
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Transform, type Readable, type TransformCallback, type Writable } from "node:stream";
-import { assertHost } from "./hosts.js";
+import { assertHost, DEFAULT_SSH_CONFIG, resolvedConfig } from "./hosts.js";
 
 const DEFAULT_TIMEOUT_S = 60;
 /** Cursor 对一次工具调用最多等 60 分钟，期间有进度通知也不例外。 */
@@ -14,12 +14,15 @@ export const KILL_GRACE_S = 5;
 /** 命令运行期间发进度的间隔；Cursor 120 秒收不到进度就会丢弃这次调用。 */
 const PROGRESS_INTERVAL_MS = 10_000;
 
-const CONTROL_PATH = join(homedir(), ".ssh", "mcp-cm-%C");
+/** %C 不含 ProxyCommand，只靠它，地址相同、走法不同的两台机器会共用一条连接，所以再带上别名。 */
+function controlPath(host: string): string {
+  return join(homedir(), ".ssh", `mcp-${createHash("sha256").update(host).digest("hex").slice(0, 6)}-%C`);
+}
 
-/** 每次调用都加的选项：同一主机复用一条连接，从不交互询问，连不上就尽快失败。 */
-const SSH_OPTIONS = [
+/** 每次调用都加的选项：同一别名复用一条连接，从不交互询问，连不上就尽快失败。 */
+const sshOptions = (host: string) => [
   "-o", "ControlMaster=auto",
-  "-o", `ControlPath=${CONTROL_PATH}`,
+  "-o", `ControlPath=${controlPath(host)}`,
   "-o", "ControlPersist=10m",
   "-o", "BatchMode=yes",
   "-o", "ConnectTimeout=10",
@@ -28,7 +31,7 @@ const SSH_OPTIONS = [
 
 /** 关掉发往 `host` 的复用连接；主机重启后这条连接已经断了，不关的话后面的调用会卡在上面。 */
 export function closeMaster(host: string): void {
-  spawnSync("ssh", ["-o", `ControlPath=${CONTROL_PATH}`, "-O", "exit", "--", host], { stdio: "ignore" });
+  spawnSync("ssh", ["-o", `ControlPath=${controlPath(host)}`, "-O", "exit", "--", host], { stdio: "ignore" });
 }
 
 /** 单次覆盖的连接参数，见 connArgs。 */
@@ -41,14 +44,15 @@ export interface Conn {
   password?: string;
 }
 
-/** connArgs 的结果：放在 SSH_OPTIONS 前面的 ssh 选项，以及要经 askpass 交给 ssh 的密码。 */
+/** connArgs 的结果：放在 sshOptions 前面的 ssh 选项，以及要经 askpass 交给 ssh 的密码。 */
 export interface ConnArgs {
   args: string[];
   password?: string;
+  identityConfig?: string;
 }
 
 /**
- * 把 conn 换成 ssh 选项。ssh 对同一选项只认第一次给的值，这些选项放在 SSH_OPTIONS 前面，就盖过了那里的
+ * 把 conn 换成 ssh 选项。ssh 对同一选项只认第一次给的值，这些选项放在 sshOptions 前面，就盖过了那里的
  * 连接复用和 BatchMode。带 conn 时不复用已有连接，否则换了密钥这类参数也会走旧连接，验证不出新参数能不能
  * 连上。跳板必须是 ssh config 里的别名；改 HostName 时，对端的主机密钥必须和 known_hosts 里这个别名原来
  * 的记录一致，保证连上的还是同一台机器。参数不对时抛错。
@@ -82,7 +86,14 @@ export function connArgs(host: string, c: Conn, configPath?: string): ConnArgs {
       "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "StrictHostKeyChecking=accept-new",
     );
   }
-  return { args, password: c.password };
+  const result: ConnArgs = { args, password: c.password };
+  if (c.identity !== undefined) {
+    // -i 只会追加密钥。跳板仍要读原配置，只有目标别名要去掉原来的密钥和证书。
+    const config = resolvedConfig(host, configPath).replace(/^(host|identityfile|certificatefile) .*\n/gm, "")
+      .replace(/^(identityagent|controlpath) (.* .*)$/gm, '$1 "$2"');
+    result.identityConfig = `Host ${host}\n${config}Host * !${host}\nInclude "${configPath ?? DEFAULT_SSH_CONFIG}"\n`;
+  }
+  return result;
 }
 
 /** 展开开头的 `~`；是本机上的普通文件时返回展开后的路径，否则返回 null。 */
@@ -96,9 +107,8 @@ export function localFile(p: string): string | null {
  * 时写成 `[HostName]:端口`，和 ssh 记录时的写法一样。哪个 known_hosts 文件里都没有时返回 null。
  */
 export function knownHostName(host: string, configPath?: string): string | null {
-  const g = spawnSync("ssh", [...(configPath ? ["-F", configPath] : []), "-G", "--", host], { encoding: "utf8" });
   const conf = new Map<string, string>();
-  for (const line of (g.stdout ?? "").split("\n")) {
+  for (const line of resolvedConfig(host, configPath).split("\n")) {
     const i = line.indexOf(" ");
     if (i > 0) conf.set(line.slice(0, i), line.slice(i + 1).trim());
   }
@@ -205,9 +215,17 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
   const timeoutS = clampTimeout(opts.timeoutS);
   const started = Date.now();
   return new Promise((resolve) => {
+    const args = [...(opts.conn?.args ?? [])];
+    let dir: string | undefined;
+    if (opts.conn?.identityConfig) {
+      dir = mkdtempSync(join(tmpdir(), "mcp-ssh-"));
+      const file = join(dir, "config");
+      writeFileSync(file, opts.conn.identityConfig, { mode: 0o600 });
+      args.push("-F", file);
+    }
     const password = opts.conn?.password;
     const askpass = password === undefined ? undefined : tempAskpass();
-    const child = spawn("ssh", [...(opts.conn?.args ?? []), ...SSH_OPTIONS, "--", host, remoteCmd], {
+    const child = spawn("ssh", [...args, ...sshOptions(host), "--", host, remoteCmd], {
       stdio: ["pipe", "pipe", "pipe"],
       env: askpass && { ...process.env, SSH_ASKPASS: askpass.file, SSH_ASKPASS_REQUIRE: "force", [SSH_PW_ENV]: password },
     });
@@ -222,6 +240,7 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
       clearTimeout(timer);
       clearInterval(ticker);
       askpass?.remove();
+      if (dir) rmSync(dir, { recursive: true, force: true });
       if (opts.stdout && !opts.stdout.writableEnded) opts.stdout.end();
       opts.signal?.removeEventListener("abort", onAbort);
       resolve({
