@@ -94,7 +94,8 @@ export const register: Register = on => {
     const out = r.content.map(c => c.type === 'text' ? c.text : '').join('')
     const [status, first = '', ...lines] = out.split('\n')
     if (r.isError || status !== 'exit=0') {
-      return { deny: `读不到 ${label}。${out}${sudo && image ? '\n图片只能用登录用户读，先用 exec 复制到它能读的地方。' : ''}` }
+      const hint = !out.includes('Permission denied') ? '' : image ? '\n图片只能用登录用户读，先用 exec 复制到它能读的地方。' : sudo ? '' : `\n要 root 权限就读 /ssh-sudo/${host}${path}。`
+      return { deny: `读不到 ${label}。${out}${hint}` }
     }
     if (first === 'directory') return { deny: '这是目录，列目录用 exec 跑 ls。' }
     if (first === 'binary') return { deny: '这是二进制文件，用 exec 处理。' }
@@ -146,10 +147,22 @@ export const register: Register = on => {
   // /clear 之后进程还在，新会话没读过的文件不能算读过。
   on('session.end', ($, e, next) => { known.clear(); return next(e) })
 
-  on('prompt.compose', async ($, e, next) => {
+  // 和 CLAUDE.md 一起放进第一条消息，放系统提示里 deepseek 会当没看到。工具用法在服务说明里也有，这里去掉的话它会改用 exec。
+  on('prompt.context', async ($, e, next) => {
     const r = await next(e)
-    if (!e.tools.includes(FILE_WRITE)) return r
-    return { sections: [...r.sections, { id: 'remote-files:paths', scope: 'session', text:
-      '~/.ssh/config 里那些主机上的文件可以直接用 Read、Edit、Write 读写，不要先拉到本机。路径写 /ssh/<别名>/<绝对路径>，如 /ssh/web1/etc/nginx/nginx.conf；要 root 权限写 /ssh-sudo/<别名>/<绝对路径>。已有文件优先用 Edit，没读全的文件不能用 Write 整份覆盖。远端的 Edit、Write 在记录里显示为 file_write，那就是改完了，不要再改一次。Grep、Glob 不认这种路径，搜索用 exec。' }] }
+    // 服务可能还没连上，先等它，再看开了哪些工具。
+    if (!(await $.mcp.connect('remote-ssh')).isConnected) return r
+    const tools = new Set((await $.tool.list()).map(t => t.name)), has = (tool: string) => tools.has(`mcp__remote-ssh__${tool}`)
+    if (!has('file_write')) return r
+    return { ...r, blocks: [...r.blocks, { name: 'remoteHosts', text: [
+      '~/.ssh/config 里的主机已经由 remote-ssh 连好，不用先查怎么连。要碰这些主机就按下面选工具，不要在本机 Bash 里跑 ssh、scp、rsync：',
+      '- 读写文件：Read、Edit、Write，路径写 /ssh/<别名>/<绝对路径>，如 /ssh/web1/etc/nginx/nginx.conf；要 root 权限写 /ssh-sudo/<别名>/<绝对路径>。不要用 exec 跑 cat、head、sed 代替，只有要带 after 或追加时才直接调 file_write。',
+      has('pipe') && '- 传本机文件到主机，或在主机之间搬数据：pipe。',
+      has('reboot') && '- 重启主机，包括进 BIOS：reboot。',
+      has('firewall') && '- 看、改防火墙：firewall。',
+      has('ssh_port') && '- 换 SSH 端口：ssh_port。',
+      '- 其他命令，包括搜索文件：exec。',
+      '没读全的文件不能用 Write 整份覆盖。远端的 Edit、Write 在记录里显示为 file_write，那就是改完了，不要再改一次。',
+    ].filter(Boolean).join('\n') }] }
   })
 }
