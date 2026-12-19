@@ -1,8 +1,16 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
-const DEFAULT_SSH_CONFIG = join(homedir(), ".ssh", "config");
+export const DEFAULT_SSH_CONFIG = join(homedir(), ".ssh", "config");
+
+/** `ssh -G` 的输出，也就是别名实际用的连接参数。 */
+export function resolvedConfig(host: string, configPath?: string): string {
+  return execFileSync("ssh", [...(configPath ? ["-F", configPath] : []), "-G", "--", host], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  });
+}
 
 /** ssh config 及其 Include 的文件里写明的 Host 别名，不含通配和取反模式。 */
 export function listHosts(configPath = DEFAULT_SSH_CONFIG): string[] {
