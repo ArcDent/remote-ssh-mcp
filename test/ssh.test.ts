@@ -1,14 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
   clampTimeout, connArgs, Gate, KILL_GRACE_S, MAX_TIMEOUT_S, parseProbe, probeHost, remoteTimeoutWrap, runSsh, sudoWrap,
-  Tap,
+  SUDO_BAD_PW, Tap,
 } from "../src/ssh.js";
 
 // 给 probeHost、runSsh 用的 ssh 是假的；下面 shell 层面的测试仍用真的 spawnSync。假 ssh 依次输出 queue 里的
@@ -54,6 +54,13 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 describe("parseProbe", () => {
+  it.each([
+    ["os=Linux\n", "Linux"], ["os=MINGW64_NT-10.0-26100\n", "MINGW64_NT-10.0-26100"],
+    ["os=\n", ""], ["os=  Darwin \r\n", "Darwin"], ["no uname\n", ""],
+  ])("读取系统名：%j", (out, os) => {
+    expect(parseProbe(out).os).toBe(os);
+  });
+
   it("认 GNU 和 uutils 的 timeout，其余不认", () => {
     const timeout = (line: string) => parseProbe(line).timeout;
     expect(timeout("timeout (GNU coreutils) 9.1\n")).toBe(true);
@@ -72,8 +79,8 @@ describe("parseProbe", () => {
   });
 
   it("从第一行判断是否支持 timeout，没有这一行也能解析", () => {
-    expect(parseProbe("timeout (GNU coreutils) 8.32\nos=MINGW64_NT-10.0\n")).toEqual({ timeout: true, msys: true });
-    expect(parseProbe("\nos=Darwin\n")).toEqual({ timeout: false, msys: false });
+    expect(parseProbe("timeout (GNU coreutils) 8.32\nos=MINGW64_NT-10.0\n")).toEqual({ timeout: true, msys: true, os: "MINGW64_NT-10.0" });
+    expect(parseProbe("\nos=Darwin\n")).toEqual({ timeout: false, msys: false, os: "Darwin" });
   });
 });
 
@@ -81,8 +88,8 @@ describe("probeHost", () => {
   it("每台主机只探测一次，结果缓存下来", async () => {
     fakeSsh.calls.length = 0;
     fakeSsh.stdout = "timeout (GNU coreutils) 8.32\nos=MINGW64_NT-10.0-22631\n";
-    expect(await probeHost("probe-once")).toEqual({ timeout: true, msys: true });
-    expect(await probeHost("probe-once")).toEqual({ timeout: true, msys: true });
+    expect(await probeHost("probe-once")).toEqual({ timeout: true, msys: true, os: "MINGW64_NT-10.0-22631" });
+    expect(await probeHost("probe-once")).toEqual({ timeout: true, msys: true, os: "MINGW64_NT-10.0-22631" });
     expect(fakeSsh.calls).toHaveLength(1);
     expect(fakeSsh.calls[0].at(-1)).toContain("uname -s");
   });
@@ -254,6 +261,29 @@ exec "$@"
     });
   const cmd = `printf '%s|' "a b" 'it'"'"'s' "$((2+3))"; echo; exit 3`;
 
+  it("包装脚本和 askpass 继承 xtrace 时都不向 stderr 写出密码", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ssh-mcp-xtrace-"));
+    try {
+      // 两段脚本都用会读取 SHELLOPTS 的 bash，即使本机的 sh 不是 bash 也能测到泄漏。
+      symlinkSync("/bin/bash", join(dir, "sh"));
+      writeFileSync(join(dir, "id"), "#!/bin/sh\necho 1000\n", { mode: 0o755 });
+      writeFileSync(join(dir, "sudo"), `#!/bin/sh
+set +x
+p=$(env SHELLOPTS=xtrace /bin/bash "$SUDO_ASKPASS") || exit 1
+[ "$p" = "$MCP_SUDO_PW" ] && echo authenticated\n`, { mode: 0o755 });
+      const pw = "xtrace-test-secret";
+      const wrapped = sudoWrap("true", undefined, pw);
+      const r = spawnSync("/bin/bash", ["-c", wrapped.cmd], {
+        input: wrapped.stdin, encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, HOME: home, SHELLOPTS: "xtrace" },
+      });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe("authenticated\n");
+      expect(r.stderr).not.toContain(pw);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("免密时不传 pswd 也能跑，命令和退出码原样传过去", () => {
     const r = login(sudoWrap(cmd));
     expect(r.stdout).toBe("a b|it's|5|\n");
@@ -295,6 +325,15 @@ exec "$@"
     login(sudoWrap("true", undefined, "s3cret"), "s3cret");
     login(sudoWrap("true", undefined, "wrong"), "s3cret");
     expect(readdirSync(home)).toEqual([]);
+  });
+
+  it("只有 askpass 被问第二次才报告拒绝，原退出码不变", () => {
+    const failed = login(sudoWrap("exit 3", undefined, "wrong"), "s3cret");
+    expect(failed.status).toBe(1);
+    expect(failed.stderr.split("\n")).toContain(SUDO_BAD_PW);
+    const ran = login(sudoWrap("exit 3", undefined, "s3cret"), "s3cret");
+    expect(ran.status).toBe(3);
+    expect(ran.stderr.split("\n")).not.toContain(SUDO_BAD_PW);
   });
 
   it("timeout 包在 sudo 里面，退出码照样传回", () => {

@@ -84,8 +84,47 @@ describe("checkCommand", () => {
     expect(checkCommand(cmd, deny, false, true)).toMatch(/自己 ssh 上去执行.*SSH_MCP_ALLOW_POWER=1/);
   });
 
-  it.each(["Restart-Computer", "shutdown -r"])("PowerShell 命令被拦时仍提示手动执行：%s", (cmd) => {
-    expect(checkCommand(cmd, deny, true, true)).toMatch(/自己 ssh 上去执行.*SSH_MCP_ALLOW_POWER=1/);
+  const restart = (word: string) => `已拦截电源类命令「${word}」，这次调用没有执行。要普通重启这台主机，请改用本服务的 reboot 工具（还没加载就先搜索 reboot），非 root 登录时带 sudo: true，它会等主机回来再报告。`;
+  const firmware = (word: string) => `已拦截电源类命令「${word}」，这次调用没有执行。要重启进 BIOS/UEFI 设置，请改用本服务的 reboot 工具并带 firmware_setup: true（还没加载就先搜索 reboot），非 root 登录时带 sudo: true。`;
+  it.each(["Restart-Computer", "shutdown -r", "Restart-Computer -Force", "Restart-Computer -FORCE:$true"])("PowerShell 本机重启被拦时提示用 reboot：%s", (cmd) => {
+    expect(checkCommand(cmd, deny, true, true)).toBe(restart(cmd.split(" ")[0]));
+  });
+
+  it.each(["shutdown /r", "shutdown.exe //r /t 0", "shutdown /r /t 30", "shutdown -R -T 5"])("Windows 本机短延时重启：%s", (cmd) => {
+    expect(checkCommand(cmd, deny, false, true)).toBe(restart("shutdown"));
+  });
+
+  it.each([
+    ["systemctl reboot --firmware-setup", "systemctl reboot"], ["shutdown /r /fw /t 20", "shutdown"],
+    ["shutdown.exe -r -FW", "shutdown"],
+  ])("进 BIOS 时指明工具参数：%s", (cmd, word) => {
+    expect(checkCommand(cmd, deny, false, true)).toBe(firmware(word));
+  });
+
+  it.each([
+    "shutdown /r /t 60", "shutdown /a", "shutdown /r /m \\\\other", "shutdown //r -a", "shutdown /r -M other",
+    "shutdown -r +5", "Restart-Computer -ComputerName x", "Restart-Computer -cn x", "Restart-Computer -Com x",
+    "Restart-Computer server01", "Restart-Computer -WhatIf", "Restart-Computer -Server:x",
+    "shutdown -r +60 /maintenance", "shutdown -r -c /abort", "shutdown /r /o /t 0", "shutdown /r @a",
+    "shutdown -r --cancel /abort", "shutdown -r -h /reason", "shutdown -r -t 5 --poweroff", "shutdown /r /s", "shutdown /r /l",
+    "shutdown //r //k", "shutdown /r $args", "shutdown /r 12:30", "shutdown /r /t 0x10", "shutdown /r /t -1",
+    "shutdown -r /some/path",
+  ])("延时、取消或指定其他主机时不给 reboot 提示：%s", (cmd) => {
+    const word = cmd.split(" ")[0];
+    expect(checkCommand(cmd, deny, word === "Restart-Computer", true)).toBe(
+      `已拦截电源类命令「${word}」。请让用户自己 ssh 上去执行，或设置 SSH_MCP_ALLOW_POWER=1 放开。`,
+    );
+  });
+
+  it.each([
+    "systemctl -H other reboot", "systemctl --host=other reboot --firmware-setup", "systemctl -M c1 reboot",
+    "systemctl -qH other reboot", "systemctl --root=/mnt reboot", "systemctl reboot --when=+10min", "systemctl --when +10min reboot",
+  ])("systemctl 指向别处或定时重启时不推荐 reboot：%s", (cmd) => {
+    expect(checkCommand(cmd, deny, false, true)).toBe("已拦截电源类命令「systemctl reboot」。请让用户自己 ssh 上去执行，或设置 SSH_MCP_ALLOW_POWER=1 放开。");
+  });
+
+  it("PowerShell 的管道可以给 Restart-Computer 提供目标", () => {
+    expect(checkCommand('"server01" | Restart-Computer', deny, true, true)).toBe("已拦截电源类命令「Restart-Computer」。请让用户自己 ssh 上去执行，或设置 SSH_MCP_ALLOW_POWER=1 放开。");
   });
 
   it("启用 reboot 工具不影响已放行的电源命令", () => {

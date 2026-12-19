@@ -7,7 +7,7 @@ import { formatResult, formatSections, text } from "../output.js";
 import { decodeClixml, hostShells, powershellCommand, SHELLS, type Shell } from "../shell.js";
 import { clampTimeout } from "../ssh.js";
 import {
-  connArg, hostArg, inContainer, maxCharsArg, progressReporter, runRaw, sudoArgs, sudoRefusal, timeoutArg,
+  connArg, hostArg, inContainer, maxCharsArg, pickSudoPassword, progressReporter, runRaw, sudoArgs, sudoRefusal, timeoutArg,
   type ToolExtra, type ToolFilter,
 } from "./common.js";
 
@@ -35,8 +35,8 @@ const inputSchema = {
   timeout: timeoutArg,
   max_chars: maxCharsArg,
   redact: z.boolean().optional().describe("给输出里的密钥值打码（password=、token:、Bearer ...），默认 true"),
-  sudo: sudoArgs.sudo.describe("以 root 身份运行，家目录也换成 root 的；sudo 要密码时再传 pswd"),
-  pswd: sudoArgs.pswd.describe("sudo 要的密码，一般是登录用户自己的；只试一次"),
+  sudo: sudoArgs.sudo.describe("以 root 身份运行，家目录也换成 root 的；sudo 要密码而服务没存时再传 pswd"),
+  pswd: sudoArgs.pswd.describe("sudo 要的密码，一般是登录用户自己的；只试一次。服务存了这台主机的密码时会自动用，不用传"),
   conn: connArg.describe(
     "这次单独改连接参数，只能配一台主机：port、user、identity（本机私钥路径，只用这把）、jump（跳板，须是上面的别名）、" +
       "hostname（改连的地址，对端主机密钥须和该别名记录的一致）、password（密码登录，只试一次）。带 conn 时不复用已有连接",
@@ -52,7 +52,8 @@ export function registerExec(server: McpServer, on: ToolFilter): void {
     {
       description:
         "在主机上执行命令，效果同 `ssh <host> '<cmd>'`；cmd 不用带最外层的引号。可用主机：" +
-        listHosts().map((h) => (shells.has(h) ? `${h} (${shells.get(h)})` : h)).join(", "),
+        listHosts().map((h) => (shells.has(h) ? `${h} (${shells.get(h)})` : h)).join(", ") +
+        (on("reboot") ? "。重启主机，包括 Windows 和重启进 BIOS，都用 reboot 工具。" : ""),
       inputSchema,
     },
     (args, extra) => exec(args, extra, shells, on),
@@ -89,6 +90,7 @@ async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>, o
   if (badSudo) return text(badSudo, true);
   const rebootTool = on("reboot") && !a.container;
   for (const r of runs) {
+    pickSudoPassword(r.host, { sudo: a.sudo, pswd: a.pswd, posix: r.shell === "posix", conn: a.conn });
     const ps = r.shell !== "posix";
     const refusal =
       checkCommand(r.cmd, undefined, ps, rebootTool) ??

@@ -7,7 +7,7 @@ import { assertHost } from "../hosts.js";
 import { formatResult, formatSections, text, withHeader } from "../output.js";
 import { clampTimeout, connArgs, localFile, probeHost, type SshResult, Tap } from "../ssh.js";
 import {
-  connArg, hostArg, maxCharsArg, progressReporter, runRaw, sudoArgs, sudoRefusal, timeoutArg, type ToolExtra,
+  connArg, hostArg, maxCharsArg, pickSudoPassword, progressReporter, runRaw, sudoArgs, sudoRefusal, timeoutArg, type ToolExtra,
   type ToolFilter,
 } from "./common.js";
 
@@ -50,6 +50,7 @@ async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise
     assertHost(e.host);
     const refusal = sudoRefusal(e) ?? checkCommand(e.cmd, undefined, false, rebootTool);
     if (refusal) return text(refusal, true);
+    pickSudoPassword(e.host, e);
   }
   if (stdinIsScript(a.to.cmd)) {
     if (!file) return text("to.cmd 从标准输入读脚本时，来源只能是本机文件，这样才能先检查脚本里的命令。", true);

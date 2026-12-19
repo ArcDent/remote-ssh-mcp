@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { compactJson, redact, text, truncate } from "../output.js";
-import { maxCharsArg, type ToolFilter } from "./common.js";
+import { assertPrivateFile, maxCharsArg, type ToolFilter } from "./common.js";
 
 const CF_BASE = "https://api.cloudflare.com";
 const TIMEOUT_MS = 30_000;
@@ -33,8 +33,7 @@ export function readToken(dir: string | undefined, account?: string): string {
   const name = account ?? names[0];
   if (!names.includes(name)) throw new Error(`没有名为「${name}」的令牌，可用的有：${names.join(", ")}`);
   const file = join(dir, name);
-  const mode = statSync(file).mode & 0o777;
-  if (mode & 0o077) throw new Error(`令牌文件 ${file} 的权限是 ${mode.toString(8)}，别人也能读；请先 chmod 600。`);
+  assertPrivateFile(file, "令牌文件");
   return readFileSync(file, "utf8").trim();
 }
 

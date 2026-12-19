@@ -305,6 +305,10 @@ export function remoteTimeoutWrap(remoteCmd: string, timeoutS: number, msys = fa
 
 /** 带 pswd 时 askpass 从这个环境变量取密码；sudo 运行的命令里会去掉它。 */
 const PW_ENV = "MCP_SUDO_PW";
+/** sudoWrap 在主机要密码而没给密码时输出的一行，本机据此换成中文指引。 */
+export const SUDO_NEED_PW = "sudo needs a password on this host: pass pswd";
+/** sudoWrap 在给的密码被 sudo 拒绝时输出的一行：askpass 被第二次调用就说明第一次给的密码错了。 */
+export const SUDO_BAD_PW = "sudo rejected the password";
 
 /**
  * 让 `remoteCmd` 经 sudo 以 root 身份运行（`-H` 让家目录也换成 root 的），返回新的命令行和标准输入。
@@ -312,24 +316,27 @@ const PW_ENV = "MCP_SUDO_PW";
  *
  * 不带 pswd 时用 `sudo -n`，主机要密码就直接失败，并提示传 pswd。带 pswd 时，密码作为标准输入的第一行
  * 传过去，不出现在命令行里，远端 `ps` 看不到；包装脚本读走这一行，余下的标准输入原样留给命令。密码经
- * 临时的 askpass 程序交给 sudo；askpass 只给一次密码，密码错了 sudo 不会接着试，免得连错几次锁住账号。
+ * 临时的 askpass 程序交给 sudo；两段脚本都先关闭命令跟踪，以免泄露密码。askpass 只给一次密码，避免反复试错锁住账号。
  */
 export function sudoWrap(remoteCmd: string, stdin?: string, pswd?: string): { cmd: string; stdin?: string } {
   const asRoot = `[ "$(id -u)" = 0 ] && exec "\${SHELL:-sh}" -c "$1"
 command -v sudo >/dev/null 2>&1 || { echo "sudo not found on this host" >&2; exit 127; }`;
   if (pswd === undefined) {
     const script = `${asRoot}
-e=$(sudo -n true 2>&1) || { printf '%s\\n' "$e" "sudo needs a password on this host: pass pswd" >&2; exit 1; }
+e=$(sudo -n true 2>&1) || { printf '%s\\n' "$e" "${SUDO_NEED_PW}" >&2; exit 1; }
 exec sudo -n -H -- "\${SHELL:-sh}" -c "$1"`;
     return { cmd: `${sh(script)} sh ${shQuote(remoteCmd)}`, stdin };
   }
-  const script = `IFS= read -r p
+  const script = `set +x
+IFS= read -r p
 ${asRoot}
 a=$(mktemp -d "\${HOME:-/tmp}/.mcp-askpass.XXXXXX") || exit 1
-trap 'rm -rf "$a"' EXIT; trap 'exit 1' HUP INT TERM
+trap 'rc=$?; [ ! -e "$a/askpass.denied" ] || echo "${SUDO_BAD_PW}" >&2; rm -rf "$a"; exit "$rc"' EXIT
+trap 'exit 1' HUP INT TERM
 cat > "$a/askpass" <<'EOF'
 #!/bin/sh
-[ -e "$0.used" ] && exit 1
+set +x
+[ -e "$0.used" ] && { : > "$0.denied"; exit 1; }
 : > "$0.used"
 printf '%s\\n' "$${PW_ENV}"
 EOF
@@ -340,6 +347,8 @@ ${PW_ENV}=$p SUDO_ASKPASS=$a/askpass sudo -A -H -- env -u ${PW_ENV} "\${SHELL:-s
 
 /** 第一次调用某台主机时探测到的信息。 */
 export interface HostInfo {
+  /** `uname -s` 的输出，如 Linux、MINGW64_NT-10.0；探测不到时为空串。 */
+  os: string;
   /** 有 GNU 或 uutils 的 `timeout`，主机能自己停掉命令（见 remoteTimeoutWrap）。 */
   timeout: boolean;
   /**
@@ -354,7 +363,11 @@ export interface HostInfo {
  * uutils 的 timeout，busybox 的 timeout 没有 `-k`。
  */
 export function parseProbe(out: string): HostInfo {
-  return { timeout: /\b(GNU|uutils) coreutils\b/.test(out), msys: /^os=(MINGW|MSYS|CYGWIN)/m.test(out) };
+  return {
+    timeout: /\b(GNU|uutils) coreutils\b/.test(out),
+    msys: /^os=(MINGW|MSYS|CYGWIN)/m.test(out),
+    os: /^os=(.*)$/m.exec(out)?.[1].trim() ?? "",
+  };
 }
 
 const hostInfo = new Map<string, HostInfo>();
@@ -368,7 +381,7 @@ export async function probeHost(host: string, conn?: ConnArgs): Promise<HostInfo
   if (cached) return cached;
   const probe = 'timeout --version 2>/dev/null | head -n 1; echo "os=$(uname -s 2>/dev/null)"';
   const r = await runSsh(host, sh(probe), { timeoutS: 15, conn });
-  if (r.timedOut || r.code === 255 || r.code === null) return { timeout: false, msys: false, failure: r };
+  if (r.timedOut || r.code === 255 || r.code === null) return { timeout: false, msys: false, os: "", failure: r };
   const info = parseProbe(r.stdout);
   hostInfo.set(host, info);
   return info;
