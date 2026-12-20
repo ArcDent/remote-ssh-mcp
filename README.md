@@ -114,7 +114,7 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 | 环境变量                 | 说明                                                                                                                   |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| `SSH_MCP_TOOLS`        | 不设时暴露 `exec`、`file_write`、`pipe`；可写逗号分隔的工具名，`exec` 总在；设为 `all` 暴露全部 8 个常用工具 |
+| `SSH_MCP_TOOLS`        | 不设时只暴露 `exec`、`file_write`、`pipe`，工具名用`,`分隔，设为`all`暴露所有工具 |
 | `SSH_MCP_SUDO_PW_DIR`  | 各主机 sudo 密码文件目录，按主机别名命名，权限需 600                                                                   |
 | `SSH_MCP_CF_TOKEN_DIR` | `cf_api` 令牌文件目录，一文件一令牌，权限需 600 或 400                                                               |
 | `SSH_MCP_HOST_SHELLS`  | 主机默认 shell，如 `arcwin=powershell`                                                                               |
