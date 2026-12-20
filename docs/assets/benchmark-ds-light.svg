@@ -15,9 +15,9 @@
     .grid, .axis { fill: none; shape-rendering: crispEdges; }
     .grid { stroke: #eaeef2; }
     .axis { stroke: #d0d7de; }
-    .base { fill: #8c959f; }
-    .mcp { fill: #6e9ecf; }
-    .plugin, .best { fill: #1a7f37; }
+    .base { fill: #d8dee4; }
+    .mcp { fill: #8c959f; }
+    .plugin, .best { fill: #1f2328; }
     .best { font-weight: 600; }
   </style>
   <rect x="0.5" y="0.5" width="959" height="457" rx="6" fill="#ffffff" stroke="#d0d7de"/>
