@@ -7,6 +7,7 @@ import { toolFilter } from "./tools/common.js";
 import { registerExec } from "./tools/exec.js";
 import { registerFiles } from "./tools/files.js";
 import { registerFirewall } from "./tools/firewall.js";
+import { closeAllMonitors, registerMonitor } from "./tools/monitor.js";
 import { registerNet } from "./tools/net.js";
 import { registerPipe } from "./tools/pipe.js";
 import { registerReboot } from "./tools/reboot.js";
@@ -28,6 +29,7 @@ const server = new McpServer(
   ].filter(Boolean).join("\n") },
 );
 registerExec(server, on);
+registerMonitor(server, on);
 registerFiles(server, on);
 registerPipe(server, on);
 registerReboot(server, on);
@@ -35,4 +37,9 @@ registerFirewall(server, on);
 registerSshPort(server, on);
 registerNet(server, on);
 registerCloudflare(server, on);
+process.stdin.once("end", closeAllMonitors);
+process.stdin.once("close", closeAllMonitors);
+process.once("exit", closeAllMonitors);
+process.once("SIGINT", () => process.exit(130));
+process.once("SIGTERM", () => process.exit(143));
 await server.connect(new StdioServerTransport());

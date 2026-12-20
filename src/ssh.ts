@@ -4,9 +4,11 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:f
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Transform, type Readable, type TransformCallback, type Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { assertHost, DEFAULT_SSH_CONFIG, resolvedConfig } from "./hosts.js";
 
 const DEFAULT_TIMEOUT_S = 60;
+export const STDERR_TRUNCATED = "...[stderr 已截断]";
 /** Cursor 对一次工具调用最多等 60 分钟，期间有进度通知也不例外。 */
 export const MAX_TIMEOUT_S = 3600;
 /** 远端 `timeout` 发出 TERM 后，再等多少秒发 KILL。 */
@@ -154,6 +156,9 @@ interface SshOptions {
   stdin?: string | Readable;
   /** 传了就不收集标准输出，边读边写进这里；ssh 结束时关掉它。 */
   stdout?: Writable;
+  maxStderrBytes?: number;
+  /** 接收端暂停读取时，子进程已退出但输出管道还没关闭。 */
+  onExit?: () => void;
   /** 本机 ssh 客户端过了 timeoutS 后还能多跑几秒，再被杀掉。 */
   graceS?: number;
   signal?: AbortSignal;
@@ -178,13 +183,25 @@ export class Gate {
   private waiting: (() => void)[] = [];
   constructor(private readonly max: number) {}
 
-  async enter(): Promise<void> {
+  async enter(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false;
     if (this.active < this.max) {
       this.active++;
-      return;
+      return true;
     }
     // 离开的一方会把名额直接交给我们，所以 `active` 不变。
-    await new Promise<void>((resolve) => this.waiting.push(resolve));
+    return new Promise<boolean>((resolve) => {
+      const admit = () => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(true);
+      };
+      const cancel = () => {
+        this.waiting.splice(this.waiting.indexOf(admit), 1);
+        resolve(false);
+      };
+      this.waiting.push(admit);
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
   }
 
   leave(): void {
@@ -203,7 +220,14 @@ const gates = new Map<string, Gate>();
 export async function runSsh(host: string, remoteCmd: string, opts: SshOptions = {}): Promise<SshResult> {
   let gate = gates.get(host);
   if (!gate) gates.set(host, (gate = new Gate(MAX_SESSIONS_PER_HOST)));
-  await gate.enter();
+  const admitted = await gate.enter(opts.signal);
+  if (!admitted || opts.signal?.aborted) {
+    if (admitted) gate.leave();
+    if (opts.stdout && !opts.stdout.writableEnded) opts.stdout.end();
+    return {
+      code: null, stdout: "", stderr: "", timedOut: false, timeoutS: clampTimeout(opts.timeoutS), cancelled: true, durationMs: 0,
+    };
+  }
   try {
     return await spawnSsh(host, remoteCmd, opts);
   } finally {
@@ -231,6 +255,8 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
+    const stderrLimit = opts.maxStderrBytes ?? Infinity;
+    let stderrBytes = 0;
     let timedOut = false;
     let cancelled = false;
     let done = false;
@@ -243,10 +269,13 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
       if (dir) rmSync(dir, { recursive: true, force: true });
       if (opts.stdout && !opts.stdout.writableEnded) opts.stdout.end();
       opts.signal?.removeEventListener("abort", onAbort);
+      const stderr = Buffer.concat(err);
+      const truncated = stderrBytes > stderrLimit;
+      const decoded = truncated ? new StringDecoder("utf8").write(stderr) : stderr.toString("utf8");
       resolve({
         code,
         stdout: Buffer.concat(out).toString("utf8"),
-        stderr: Buffer.concat(err).toString("utf8") + extraErr,
+        stderr: decoded + extraErr + (truncated ? `\n${STDERR_TRUNCATED}` : ""),
         timedOut,
         timeoutS,
         cancelled,
@@ -276,12 +305,17 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
 
     if (opts.stdout) child.stdout.pipe(opts.stdout);
     else child.stdout.on("data", (d: Buffer) => out.push(d));
-    child.stderr.on("data", (d: Buffer) => err.push(d));
+    child.stderr.on("data", (d: Buffer) => {
+      const left = stderrLimit - stderrBytes;
+      if (left > 0) err.push(d.length <= left ? d : Buffer.from(d.subarray(0, left)));
+      stderrBytes += d.length;
+    });
     child.stdin.on("error", () => {});
     if (typeof opts.stdin === "object") opts.stdin.pipe(child.stdin);
     else child.stdin.end(opts.stdin ?? "");
 
     child.on("error", (e) => finish(null, String(e)));
+    if (opts.onExit) child.once("exit", opts.onExit);
     child.on("close", (code) => finish(code));
     if (opts.signal?.aborted) onAbort();
     else opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -395,11 +429,11 @@ const hostInfo = new Map<string, HostInfo>();
  * 返回 `host` 的 HostInfo，每台主机只探测一次。连不上主机时探测结果不缓存，放在 `failure` 里返回。带 conn
  * 时探测也按 conn 连，别名本身连不上时照样能探测。
  */
-export async function probeHost(host: string, conn?: ConnArgs): Promise<HostInfo & { failure?: SshResult }> {
+export async function probeHost(host: string, conn?: ConnArgs, signal?: AbortSignal): Promise<HostInfo & { failure?: SshResult }> {
   const cached = hostInfo.get(host);
   if (cached) return cached;
   const probe = 'timeout --version 2>/dev/null | head -n 1; echo "os=$(uname -s 2>/dev/null)"';
-  const r = await runSsh(host, sh(probe), { timeoutS: 15, conn });
+  const r = await runSsh(host, sh(probe), { timeoutS: 15, conn, signal });
   if (r.timedOut || r.code === 255 || r.code === null) return { timeout: false, msys: false, os: "", failure: r };
   const info = parseProbe(r.stdout);
   hostInfo.set(host, info);

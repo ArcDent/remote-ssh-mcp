@@ -4,5 +4,13 @@
   "author": { "name": "ArcDent" },
   "license": "MIT",
   "repository": "https://github.com/ArcDent/remote-ssh-mcp",
+  "userConfig": {
+    "showFileWrite": {
+      "type": "boolean",
+      "title": "暴露 file_write 工具",
+      "description": "需要 after 自动回滚、追加写或显式密码时开启",
+      "default": false
+    }
+  },
   "engines": { "claude-code": ">=2.1.352" }
 }

@@ -1,5 +1,6 @@
+import { once } from "node:events";
 import { describe, expect, it } from "vitest";
-import { allocate, compactJson, formatResult, formatSections, redact, truncate } from "../src/output.js";
+import { allocate, compactJson, createLineRedactor, formatResult, formatSections, redact, truncate } from "../src/output.js";
 
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1}`).join("\n") + "\n";
 
@@ -102,7 +103,122 @@ describe("formatSections", () => {
   });
 });
 
+describe("createLineRedactor", () => {
+  it("拼回跨块的 UTF-8 和密钥，完整行立即输出，末尾残片在结束时打码", () => {
+    const got: string[] = [];
+    const stream = createLineRedactor((line) => { got.push(line); });
+    const data = Buffer.from("日志 token=" + "a".repeat(8) + "\r\n\nBearer abcdefgh");
+    stream.write(data.subarray(0, 1));
+    stream.write(data.subarray(1, 16));
+    expect(got).toEqual([]);
+    stream.write(data.subarray(16));
+    expect(got).toEqual(["日志 token=<redacted>", ""]);
+    stream.end();
+    expect(got).toEqual(["日志 token=<redacted>", "", "Bearer <redacted>"]);
+  });
+
+  it("超长行只打码并输出前缀，丢掉余下内容，刚好到上限的 CRLF 行不截断", () => {
+    const got: string[] = [];
+    const stream = createLineRedactor((line) => { got.push(line); }, 16);
+    stream.write("token=" + "a".repeat(6) + " ");
+    stream.write("x".repeat(100_000));
+    stream.write("tail\nabcdefghijklmnop\r");
+    stream.end("\n0123456789012界 🌍");
+    expect(got).toEqual([
+      "token=<redacted> ...[行过长已截断]", "abcdefghijklmnop", "0123456789012界 ...[行过长已截断]",
+    ]);
+  });
+
+  it("凭据横跨截断点时不泄漏残片，也不输出半个打码标记", () => {
+    const got: string[] = [];
+    const stream = createLineRedactor((line) => { got.push(line); }, 15);
+    stream.write("url https://u:" + "SecretPass123@h\nfield token=" + "abcdefghijkl\n");
+    stream.write("key ghp_" + "a".repeat(24) + "\n");
+    stream.end("long https://u:" + "x".repeat(600) + "@h");
+    expect(got).toEqual(["url", "field", "key <redacted>", "long"].map((s) => `${s} ...[行过长已截断]`));
+  });
+
+  it("逐行等异步接收完成，末尾残片交付后才结束", async () => {
+    const got: string[] = [];
+    let resume: () => void;
+    const stream = createLineRedactor((s) => new Promise<void>((resolve) => {
+      got.push(s);
+      resume = resolve;
+    }));
+    const done = once(stream, "finish");
+    stream.end("one\ntwo\ntail");
+    for (const [i, s] of ["one", "two", "tail"].entries()) {
+      expect(got).toHaveLength(i + 1);
+      expect(got[i]).toBe(s);
+      expect(stream.writableFinished).toBe(false);
+      resume!();
+      await Promise.resolve();
+    }
+    await done;
+  });
+});
+
 describe("redact", () => {
+  it.each(["\u3000", "\u00a0", "\u202f"])("字段和认证凭据接受同行 Unicode 空白 %j", (space) => {
+    expect(redact(`password:${space}secret123`)).toBe(`password:${space}<redacted>`);
+    expect(redact(`token${space}=abcdef1234`)).toBe(`token${space}=<redacted>`);
+    expect(redact(`Bearer${space}abcdef1234`)).toBe("Bearer <redacted>");
+    expect(redact(`Basic${space}abcdef1234`)).toBe("Basic <redacted>");
+  });
+
+  it.each(["\r", "\u2028", "\u2029"])("字段和认证凭据不跨过换行符 %j", (nl) => {
+    const input = `## Password:${nl}NB_END\ntoken${nl}= abcdefgh\n## Basic${nl}NB_END\nBearer${nl}abcdefgh`;
+    expect(redact(input)).toBe(input);
+  });
+
+  it.each(["## Password:\nNB_END", "token =\n\nNB_END", "secrets:\n  database:", "token\n= abcdefgh"])(
+    "密钥字段只匹配同行的值，不吞掉下一行：%j", (input) => {
+      expect(redact(input)).toBe(input);
+    },
+  );
+
+  it.each([["0123456789abcdef", 32], ["token", 64], ["tag.", 64], ["://", 64]] as const)(
+    "重复 %s 到 %i KiB 时打码不反复扫描同一段", (pattern, size) => {
+      const input = pattern.repeat(Math.ceil(size * 1024 / pattern.length)).slice(0, size * 1024);
+      const start = performance.now();
+      const result = redact(input);
+      const elapsed = performance.now() - start;
+      expect(result).toBe(input);
+      expect(elapsed).toBeLessThan(50);
+    },
+  );
+
+  it("保留 diff 行首符号，隐藏复合协议和普通 URL 中的密码", () => {
+    const prefixes = ["+https", "-https", ".https", "git+ssh", "https"];
+    const urls = (password: string) => prefixes.map((p) => `${p}://user:${password}@github.com/org/repo.git`).join("\n");
+    expect(redact(urls("secret123"))).toBe(urls("<redacted>"));
+  });
+
+  it.each(["2-", "\x1b[32m+"])("保留 grep 行号或 git diff 颜色前缀 %j，隐藏 URL 密码", (prefix) => {
+    expect(redact(`${prefix}https://user:pass@host`)).toBe(`${prefix}https://user:<redacted>@host`);
+  });
+
+  it("协议不能紧跟单词字符，两个字符的密码不打码", () => {
+    const input = "foo_https://user:" + "abcdef@host 123abc://user:abcdef@host -https://u:ab@h";
+    expect(redact(input)).toBe(input);
+  });
+
+  it.each([
+    ["url=https://u:p@h", "url=https://u:p@h"],
+    ["url=https://u:example@h", "url=https://u:<redacted>@h"],
+    ['url="https://u:example@h"', 'url="https://u:<redacted>@h"'],
+    ["'git+ssh://u:example@h/path'", "'git+ssh://u:<redacted>@h/path'"],
+    ["url=https://host/?token=" + "abcdef", "url=https://host/?token=<redacted>"],
+  ])("URL 只隐藏符合原有规则的凭据：%s", (input, expected) => {
+    expect(redact(input)).toBe(expected);
+  });
+
+  it("Basic 和 Bearer 只打码同一行里的凭据，不吞掉下一行的帧标记", () => {
+    const lines = "## Basic\nNB_END\nBearer\nabcdefgh";
+    expect(redact(lines)).toBe(lines);
+    expect(redact("Basic dXNlcjpwYXNz\nBearer abcdefgh")).toBe("Basic <redacted>\nBearer <redacted>");
+  });
+
   it.each([
     ["password=hunter2xyz", "password=<redacted>"],
     ["api_key: sk-abcdefghijklmnop", "api_key: <redacted>"],

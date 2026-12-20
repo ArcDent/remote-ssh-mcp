@@ -6,10 +6,10 @@ on:
     tags:
       - "v*"
 
-# 同时只跑一次发布；又推了 tag 时，取消还没跑完的那次
+# 一次只跑一个发布，后推的 tag 排队。旧版本排在后面也不要紧，npm 不接受比现有版本低的版本号
 concurrency:
   group: release
-  cancel-in-progress: true
+  queue: max
 
 jobs:
   # 依赖包的代码只在这一段运行，这一段没有发布权限
@@ -25,9 +25,10 @@ jobs:
         with:
           node-version: 24
 
-      # package.json 里的版本号只是占位，发布的版本以 tag 为准；tag 不是完整的版本号就在这里停下
+      # package.json 里的版本号只是占位，发布的版本以 tag 为准。npm 会把 v0.02.0、v1.2.3+test.1 改写成正式版，
+      # 所以要求它写下的版本和 tag 一模一样，tag 写错了就在这里停下
       - name: 按 tag 写版本号
-        run: npm version "$GITHUB_REF_NAME" --no-git-tag-version
+        run: npm version "$GITHUB_REF_NAME" --no-git-tag-version | grep -Fx -- "$GITHUB_REF_NAME"
 
       # npm ci 会顺带执行 prepare，也就是构建
       - run: npm ci

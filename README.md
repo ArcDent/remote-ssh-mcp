@@ -129,20 +129,6 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 具体拦哪些命令，以及其他安全细节，见 [docs/tools.md](docs/tools.md#危险命令拦截) 的「危险命令拦截」和「安全」两节。
 
-## 开发
-
-```sh
-npm install
-npm run build
-npm test
-npm run call -- --list
-npm run call -- exec '{"host":"web1","cmd":"uptime"}'
-```
-
-`npm run call` 用来在本地直接调用工具，运行前要先 `npm run build`。
-
-发版只需要建 tag 并推送，比如 `git tag v0.5.0 && git push origin v0.5.0`。测试通过后会自动发到 npm 和 GitHub Release，版本号取自 tag，`package.json` 里的 `0.0.0-dev` 不用改。
-
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。
