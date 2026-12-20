@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="458" viewBox="0 0 960 458" lang="zh-CN" role="img" aria-labelledby="title desc">
+  <title id="title">remote-ssh-mcp v0.6.0 运维实测对比</title>
+  <desc id="desc">DeepSeek v4.1 Flash 在 10 道 Linux 运维题上的实测对比。不用工具、只装 MCP、MCP + 插件三种模式的每题平均 Token 为 218,720、191,316、123,398，平均总耗时为 49.7s、44.8s、29.9s。</desc>
+  <style>
+    svg {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+      fill: #e6edf3;
+    }
+    .heading { font-size: 15px; font-weight: 600; }
+    .legend { font-size: 13px; fill: #8b949e; }
+    .ticks { font-size: 12.5px; fill: #8b949e; text-anchor: middle; }
+    .delta { font-size: 13.5px; }
+    .grid, .axis { fill: none; shape-rendering: crispEdges; }
+    .grid { stroke: #21262d; }
+    .axis { stroke: #30363d; }
+    .base { fill: #6e7681; }
+    .mcp { fill: #388bfd; }
+    .plugin, .best { fill: #3fb950; }
+    .best { font-weight: 600; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="457" rx="6" fill="#0d1117" stroke="#30363d"/>
+
+  <!-- Top Section: Overall Averages (300px wide plots, 24px tall bars) -->
+  <g id="averages">
+    <g class="heading">
+      <text x="24" y="34">测试模式</text>
+      <text x="118" y="34">每题平均 Token</text>
+      <text x="536" y="34">每题平均总耗时</text>
+    </g>
+
+    <!-- Token grid: x=118..418 (300px = 250k, 1.2px/k) -->
+    <path class="grid" d="M178 46v108 M238 46v108 M298 46v108 M358 46v108 M418 46v108"/>
+    <path class="axis" d="M118 46v108h300"/>
+    <g class="ticks">
+      <text x="118" y="171">0</text>
+      <text x="178" y="171">50k</text>
+      <text x="238" y="171">100k</text>
+      <text x="298" y="171">150k</text>
+      <text x="358" y="171">200k</text>
+      <text x="418" y="171">250k</text>
+    </g>
+
+    <!-- Time grid: x=536..836 (300px = 50s, 6px/s) -->
+    <path class="grid" d="M596 46v108 M656 46v108 M716 46v108 M776 46v108 M836 46v108"/>
+    <path class="axis" d="M536 46v108h300"/>
+    <g class="ticks">
+      <text x="536" y="171">0</text>
+      <text x="596" y="171">10s</text>
+      <text x="656" y="171">20s</text>
+      <text x="716" y="171">30s</text>
+      <text x="776" y="171">40s</text>
+      <text x="836" y="171">50s</text>
+    </g>
+
+    <!-- Row 1: 不用工具 -->
+    <g>
+      <text x="24" y="69">不用工具</text>
+      <rect class="base" x="118" y="52" width="262.464" height="24" rx="2"><title>218,720 Token</title></rect>
+      <rect class="base" x="536" y="52" width="298.2" height="24" rx="2"/>
+      <g text-anchor="end">
+        <text x="466" y="69">219k</text>
+        <text x="882" y="69">49.7s</text>
+      </g>
+    </g>
+
+    <!-- Row 2: 只装 MCP -->
+    <g>
+      <text x="24" y="103">只装 MCP</text>
+      <rect class="mcp" x="118" y="86" width="229.5792" height="24" rx="2"><title>191,316 Token</title></rect>
+      <rect class="mcp" x="536" y="86" width="268.8" height="24" rx="2"/>
+      <g text-anchor="end">
+        <text x="466" y="103">191k</text>
+        <text class="delta" x="514" y="103">-13%</text>
+        <text x="882" y="103">44.8s</text>
+        <text class="delta" x="936" y="103">-10%</text>
+      </g>
+    </g>
+
+    <!-- Row 3: MCP + 插件 -->
+    <g class="best">
+      <text x="24" y="137">MCP + 插件</text>
+      <rect class="plugin" x="118" y="120" width="148.0776" height="24" rx="2"><title>123,398 Token</title></rect>
+      <rect class="plugin" x="536" y="120" width="179.4" height="24" rx="2"/>
+      <g text-anchor="end">
+        <text x="466" y="137">123k</text>
+        <text class="delta" x="514" y="137">-44%</text>
+        <text x="882" y="137">29.9s</text>
+        <text class="delta" x="936" y="137">-40%</text>
+      </g>
+    </g>
+  </g>
+
+  <path class="axis" d="M24 190H936"/>
+
+  <!-- Bottom Section: Top 4 Scenarios (448px wide plot, 17px tall bars) -->
+  <g id="scenarios">
+    <g class="heading">
+      <text x="24" y="218">典型场景</text>
+      <text x="196" y="218">Token 用量</text>
+      <text x="772" y="218" text-anchor="end">Token</text>
+      <text x="836" y="218" text-anchor="end">降幅</text>
+      <text x="936" y="218" text-anchor="end">耗时</text>
+    </g>
+    <g class="legend">
+      <rect class="base" x="454" y="207" width="13" height="10" rx="1.5"/>
+      <text x="472" y="217">不用工具</text>
+      <rect class="plugin" x="544" y="207" width="13" height="10" rx="1.5"/>
+      <text x="562" y="217">MCP + 插件</text>
+    </g>
+
+    <!-- Shared X-axis: x=196..644 (448px = 700k, 64px per 100k) -->
+    <path class="grid" d="M260 230v194 M324 230v194 M388 230v194 M452 230v194 M516 230v194 M580 230v194 M644 230v194"/>
+    <path class="axis" d="M196 230v194h448"/>
+    <g class="ticks">
+      <text x="196" y="441">0</text>
+      <text x="260" y="441">100k</text>
+      <text x="324" y="441">200k</text>
+      <text x="388" y="441">300k</text>
+      <text x="452" y="441">400k</text>
+      <text x="516" y="441">500k</text>
+      <text x="580" y="441">600k</text>
+      <text x="644" y="441">700k</text>
+    </g>
+
+    <!-- T09: 701,975 -> 181,711 -->
+    <g>
+      <text x="24" y="259">换 SSH 端口与多别名</text>
+      <rect class="base" x="196" y="235" width="449.264" height="17" rx="2"><title>不用工具：701,975 Token</title></rect>
+      <rect class="plugin" x="196" y="256" width="116.295" height="17" rx="2"><title>MCP + 插件：181,711 Token</title></rect>
+      <g text-anchor="end">
+        <text x="772" y="259">702k → <tspan class="best">182k</tspan></text>
+        <text class="best" x="836" y="259">-74%</text>
+        <text x="936" y="259">133s → <tspan class="best">41s</tspan></text>
+      </g>
+    </g>
+
+    <!-- T08: 396,355 -> 113,073 -->
+    <g>
+      <text x="24" y="307">改 nftables 防火墙</text>
+      <rect class="base" x="196" y="283" width="253.667" height="17" rx="2"><title>不用工具：396,355 Token</title></rect>
+      <rect class="plugin" x="196" y="304" width="72.367" height="17" rx="2"><title>MCP + 插件：113,073 Token</title></rect>
+      <g text-anchor="end">
+        <text x="772" y="307">396k → <tspan class="best">113k</tspan></text>
+        <text class="best" x="836" y="307">-71%</text>
+        <text x="936" y="307">97s → <tspan class="best">27s</tspan></text>
+      </g>
+    </g>
+
+    <!-- T06: 191,139 -> 40,730 -->
+    <g>
+      <text x="24" y="355">读远端 PDF 与笔记</text>
+      <rect class="base" x="196" y="331" width="122.329" height="17" rx="2"><title>不用工具：191,139 Token</title></rect>
+      <rect class="plugin" x="196" y="352" width="26.067" height="17" rx="2"><title>MCP + 插件：40,730 Token</title></rect>
+      <g text-anchor="end">
+        <text x="772" y="355">191k → <tspan class="best">41k</tspan></text>
+        <text class="best" x="836" y="355">-79%</text>
+        <text x="936" y="355">43s → <tspan class="best">13s</tspan></text>
+      </g>
+    </g>
+
+    <!-- T07: 174,327 -> 113,516 -->
+    <g>
+      <text x="24" y="403">盯部署日志抓令牌</text>
+      <rect class="base" x="196" y="379" width="111.569" height="17" rx="2"><title>不用工具：174,327 Token</title></rect>
+      <rect class="plugin" x="196" y="400" width="72.650" height="17" rx="2"><title>MCP + 插件：113,516 Token</title></rect>
+      <g text-anchor="end">
+        <text x="772" y="403">174k → <tspan class="best">114k</tspan></text>
+        <text class="best" x="836" y="403">-35%</text>
+        <text x="936" y="403">43s → 43s</text>
+      </g>
+    </g>
+  </g>
+</svg>
