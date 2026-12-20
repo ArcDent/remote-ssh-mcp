@@ -1,4 +1,6 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import type { SshResult } from "./ssh.js";
 
 export const DEFAULT_MAX_CHARS = 4000;
@@ -46,26 +48,118 @@ export function allocate(lengths: number[], budget: number): number[] {
 export const REDACTED = "<redacted>";
 
 /** 名字看得出是密钥的 `name: value` 或 `name=value`，JSON 写法也算。 */
-const SECRET_FIELD =
-  /([\w.-]*(?:pass(?:wd|word)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|management[_-]?key|authorization)[\w.-]*["']?\s*[:=]\s*["']?)(?!(?:Bearer|Basic)\b)([^\s"',;]+)/gi;
+const SECRET_FIELD_NAME =
+  /(?:pass(?:wd|word)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|management[_-]?key|authorization)/i;
+const SECRET_FIELD = /(?<![\w.-])[\w.-]+["']?[^\S\r\n\u2028\u2029]*[:=][^\S\r\n\u2028\u2029]*["']?/g;
+const SECRET_VALUE = /(?!(?:Bearer|Basic)\b)[^\s"',;]+/iy;
 /** 单凭格式就认得出的凭据。 */
 const SECRET_SHAPES = [
-  /\b(Bearer|Basic)\s+[\w.~+/=-]{6,}/g,
+  /\b(Bearer|Basic)[^\S\r\n\u2028\u2029]+[\w.~+/=-]{6,}/g,
   /\b(?:sk-[\w-]{16,}|ghp_\w{20,}|github_pat_\w{20,}|hskey-[\w-]{10,}|xox[abp]-[\w-]{10,}|AKIA[0-9A-Z]{16})/g,
-  /(\b[a-z][\w+.-]*:\/\/[^/\s:@]+:)[^@\s/]{3,}@/gi,
 ];
+
+/** 从 :// 回看协议名，避免在长串点号上反复扫描，也保留 diff 行首的加减号。 */
+function redactUrlCredentials(s: string): string {
+  let out = "", start = 0;
+  for (let sep = s.indexOf("://"); sep !== -1; sep = s.indexOf("://", sep + 3)) {
+    let scheme = sep;
+    while (scheme > 0 && /[a-zA-Z0-9+.-]/.test(s[scheme - 1])) scheme--;
+    // grep 行号和 diff 颜色码也可能落在这段里，协议从单词边界上的字母开始。
+    while (scheme < sep) {
+      if (/[a-zA-Z]/.test(s[scheme]) && (scheme === 0 || !/\w/.test(s[scheme - 1]))) break;
+      scheme++;
+    }
+    if (scheme === sep) continue;
+
+    let colon = sep + 3;
+    while (colon < s.length && !/[/\s:@]/.test(s[colon])) colon++;
+    if (colon === sep + 3 || s[colon] !== ":") continue;
+    let at = colon + 1;
+    while (at < s.length && !/[@\s/]/.test(s[at])) at++;
+    if (s[at] !== "@" || at - colon - 1 < 3) continue;
+    out += s.slice(start, colon + 1) + REDACTED;
+    start = at;
+  }
+  return out + s.slice(start);
+}
 
 /**
  * 把命令输出里的密钥值换成 REDACTED。像路径、变量引用或占位符的值，纯数字（如 token 计数），
  * 以及不到 6 个字符的值（如开关），都不打码。
  */
 export function redact(s: string): string {
-  let out = s.replace(SECRET_FIELD, (m, name: string, value: string) =>
-    value.length < 6 || /^[/${<]/.test(value) || /^\d+$/.test(value) ? m : name + REDACTED,
-  );
+  let out = "", start = 0;
+  // 普通字段只读到分隔符，否则 url=... 会吞掉查询参数里的 token=...。
+  for (let field; (field = SECRET_FIELD.exec(s));) {
+    if (!SECRET_FIELD_NAME.test(field[0])) continue;
+    const offset = SECRET_FIELD.lastIndex;
+    SECRET_VALUE.lastIndex = offset;
+    const value = SECRET_VALUE.exec(s)?.[0];
+    if (!value) continue;
+    SECRET_FIELD.lastIndex = SECRET_VALUE.lastIndex;
+    if (value.length < 6 || /^[/${<]/.test(value) || /^\d+$/.test(value)) continue;
+    out += s.slice(start, offset) + REDACTED;
+    start = SECRET_FIELD.lastIndex;
+  }
+  out += s.slice(start);
   out = out.replace(SECRET_SHAPES[0], (_m, scheme: string) => `${scheme} ${REDACTED}`);
   out = out.replace(SECRET_SHAPES[1], REDACTED);
-  return out.replace(SECRET_SHAPES[2], (_m, prefix: string) => `${prefix}${REDACTED}@`);
+  return redactUrlCredentials(out);
+}
+
+const LOOKAHEAD = 512;
+
+/** 先让打码规则看到截断点之后的内容。若仍然只拿到半个词，就不输出这个词。 */
+export function redactLine(line: string, maxLineChars = 16384, partial = false): string {
+  const limit = maxLineChars + LOOKAHEAD;
+  const masked = redact(line.slice(0, limit));
+  const truncated = line.length > maxLineChars || masked.length > maxLineChars;
+  if (!truncated && !partial) return masked;
+  let end = Math.min(masked.length, maxLineChars);
+  const split = end < masked.length ? /\S/.test(masked[end]) : partial || line.length > limit;
+  if (split) {
+    while (end && /\S/.test(masked[end - 1])) end--;
+  }
+  return masked.slice(0, end).trimEnd() + (truncated ? " ...[行过长已截断]" : "");
+}
+
+/** 密钥和 UTF-8 字符都可能横跨两次读取，攒够一行再打码。 */
+export function createLineRedactor(onLine: (line: string) => void | Promise<void>, maxLineChars = 16384): Writable {
+  const decoder = new StringDecoder("utf8");
+  let line = "";
+  function flush() {
+    const masked = redactLine(line.replace(/\r$/, ""), maxLineChars);
+    line = "";
+    return onLine(masked);
+  }
+  return new Writable({
+    write(chunk, _encoding, done) {
+      const data = decoder.write(chunk);
+      let start = 0;
+      function next() {
+        while (start < data.length) {
+          const end = data.indexOf("\n", start);
+          const limit = start + maxLineChars + LOOKAHEAD + 2 - line.length;
+          line += data.slice(start, Math.min(end < 0 ? data.length : end, limit));
+          if (end < 0) break;
+          start = end + 1;
+          const pending = flush();
+          if (pending instanceof Promise) {
+            pending.then(next, done);
+            return;
+          }
+        }
+        done();
+      }
+      next();
+    },
+    final(done) {
+      line += decoder.end();
+      const pending = line ? flush() : undefined;
+      if (pending instanceof Promise) pending.then(() => done(), done);
+      else done();
+    },
+  });
 }
 
 export function text(t: string, isError = false): CallToolResult {
