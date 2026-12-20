@@ -15,10 +15,10 @@
     .grid, .axis { fill: none; shape-rendering: crispEdges; }
     .grid { stroke: #21262d; }
     .axis { stroke: #30363d; }
-    .base { fill: #6e7681; }
-    .mcp { fill: #388bfd; }
-    .plugin, .best { fill: #3fb950; }
-    .best { font-weight: 600; }
+    .base { fill: #30363d; }
+    .mcp { fill: #6e7681; }
+    .plugin { fill: #e6edf3; }
+    .best { fill: #f0f6fc; font-weight: 600; }
   </style>
   <rect x="0.5" y="0.5" width="959" height="457" rx="6" fill="#0d1117" stroke="#30363d"/>
 
