@@ -45,7 +45,8 @@ test('Claude 主会话用原生 PDF，先经 exec 核对大小，拒绝 sudo、�
   size = 8
   expect((await $.tool.run(pdf)).result).toEqual({ type: 'pdf', file: { filePath: pdf.file_path, base64: stdout, originalSize: size } })
   for (const part of ['-d', '-f', 'wc -c', '2097152']) expect(commands[0]).toContain(part)
-  expect(processes[0]).toEqual({ argv: ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', 'web',
+  expect(processes[0]).toEqual({ argv: ['ssh', '-T', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no',
+    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectionAttempts=1', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', 'web',
     "[ -f '/a.PDF' ] && : < '/a.PDF' || exit 1; head -c 2097153 < '/a.PDF' | base64 | tr -d '\\r\\n'"], init: { timeoutMs: 120000 } })
   for (model of ['us.anthropic.claude-sonnet-4', 'publishers/anthropic/models/claude-sonnet-4', 'vertex:claude-sonnet-4']) {
     expect((await $.tool.run(pdf)).result).toMatchObject({ type: 'pdf' })

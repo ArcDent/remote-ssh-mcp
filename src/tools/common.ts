@@ -181,7 +181,7 @@ export async function runRaw(host: string, remoteCmd: string, o: RunOptions = {}
   if (refusal) throw new Error(refusal);
   const { pswd, stored } = pickSudoPassword(host, o);
   const conn = o.conn && connArgs(host, o.conn);
-  const probe = await probeHost(host, conn);
+  const probe = await probeHost(host, conn, o.signal ?? o.extra?.signal);
   if (probe.failure) return probe.failure;
   const wrap = probe.timeout && (probe.msys || o.posix !== false);
   const timeoutS = clampTimeout(o.timeoutS);

@@ -280,8 +280,8 @@ export const register: Register = (on, options) => {
     if (!has('exec') && !has('file_write')) return r
     return { ...r, blocks: [...r.blocks, { name: 'remoteHosts', text: [
       '~/.ssh/config 里的主机由 remote-ssh 连接，不要在本机 Bash 里直接跑 ssh、scp、rsync。',
-      has('file_write') && '- 读写文件用 Read、Edit、Write，路径写 /ssh/<别名>/<绝对路径>，要 root 权限写 /ssh-sudo/<别名>/<绝对路径>。Read 支持文本、图片、PDF 和 .ipynb。图片和 PDF 只能用登录用户读取，PDF 和 .ipynb 只读。' + (showFileWrite ? '只有要带 after 或追加时才直接调 file_write。' : ''),
-      has('monitor_open') && '- 实时盯远端日志或条件轮询用 Monitor，写 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && ...。',
+      has('file_write') && '- 读写文件用 Read、Edit、Write，路径写 /ssh/<别名>/<绝对路径>，要 root 权限写 /ssh-sudo/<别名>/<绝对路径>；覆盖和修改前会自动备份到 ~/ops-backups/ 并保留权限，含 <redacted> 打码的文件可直接用 Edit 局部修改。Read 支持文本、图片、PDF 和 .ipynb。图片和 PDF 只能用登录用户读取，PDF 和 .ipynb 只读。' + (showFileWrite ? '只有要带 after 或追加时才直接调 file_write。' : ''),
+      has('monitor_open') && '- 实时盯远端日志或条件轮询用 Monitor，必须以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <单条命令或简单 while/until 轮询> 开头；/ssh/ 和 /ssh-sudo/ 是虚拟路径而非本机挂载目录，写进多行脚本或循环体不会走远端。',
       has('pipe') && '- 传本机文件到主机，或在主机之间搬数据：pipe。',
       has('reboot') && '- 重启主机，包括进 BIOS：reboot。',
       has('firewall') && '- 看、改防火墙：firewall。',

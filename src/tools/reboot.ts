@@ -4,7 +4,7 @@ import { z } from "zod";
 import { assertHost } from "../hosts.js";
 import { formatResult, text, withHeader } from "../output.js";
 import { decodeClixml, powershellCommand } from "../shell.js";
-import { closeMaster, connArgs, type HostInfo, probeHost } from "../ssh.js";
+import { connArgs, type HostInfo, probeHost } from "../ssh.js";
 import { connArg, hostArg, progressReporter, runRaw, sh, sudoArgs, type ToolExtra, type ToolFilter } from "./common.js";
 
 /** 等主机回来时每隔多久试一次。 */
@@ -144,7 +144,7 @@ export function registerReboot(server: McpServer, on: ToolFilter): void {
 export async function reboot(a: RebootArgs, extra: ToolExtra): Promise<CallToolResult> {
   const { host, conn, wait } = a;
   assertHost(host);
-  const probe = await probeHost(host, conn && connArgs(host, conn));
+  const probe = await probeHost(host, conn && connArgs(host, conn), extra.signal);
   if (probe.failure) return formatResult(probe.failure);
   const kind = hostKind(probe);
   if (!kind) return text(`reboot 不支持 ${probe.os} 主机，只支持 Linux 和 Windows，没有重启。`, true);
@@ -162,13 +162,10 @@ export async function reboot(a: RebootArgs, extra: ToolExtra): Promise<CallToolR
     if (win) start.stderr = decodeClixml(start.stderr);
     return result({ ...formatResult(start), isError: true });
   }
-  closeMaster(host);
-
-  // 用新连接试，不走复用连接：主机重启后旧连接已经断了。
   const readCmd = win ? powershellCommand("powershell", WINDOWS_UPTIME) : READ_BOOT_ID;
   const read = async () => {
     if (extra.signal.aborted) throw new Error("客户端取消了调用，主机可能正在重启。");
-    const r = await runRaw(host, readCmd, { ...opts, timeoutS: 15, conn: conn ?? {} });
+    const r = await runRaw(host, readCmd, { ...opts, timeoutS: 15 });
     if (r.cancelled) throw new Error("客户端取消了调用，主机可能正在重启。");
     if (r.timedOut || r.code === 255 || r.code === null) return null;
     return r.code === 0 ? r.stdout.trim() : "";

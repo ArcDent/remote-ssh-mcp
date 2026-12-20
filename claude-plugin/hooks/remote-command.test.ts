@@ -61,6 +61,33 @@ test('直接指定路径和先 cd 时，GNU tail 的跟踪参数都要用 Monito
   expect(parseBashRemote('tail +50F /ssh/web/log').kind).toBe('deny')
 })
 
+test('远端 Monitor 的单管道给出具体指引，其他拒绝和本机路由不变', async ($, on) => {
+  const reason = '远端 Monitor 不支持管道，请去掉 | 后直接监控原文件，例如 tail -F /ssh/<别名>/<路径>；需要复杂过滤请改用 exec。'
+  const invalid = '远端命令只支持单台主机、单个静态路径和单行简单命令，复杂命令请用 exec。'
+  let local = 0
+  on('tool.call', { tool: 'Monitor' }, () => { local++; return { deny: '本机' } })
+  for (const command of [
+    'tail -F /ssh/web/log | grep err', 'cd /ssh/web/dir && tail -F app.log | grep err',
+    'tail -F /ssh-sudo/web/log | grep err | head', 'cd -- "/ssh/web/a b" && tail -F app.log | grep err',
+    'tail -F /ssh/web/log | grep ">"', "tail -F /ssh/web/log | grep '<err>'",
+    "tail -F /ssh/web/log | grep '$(echo err)'",
+  ]) {
+    expect(parseMonitorRemote(command)).toEqual({ kind: 'deny', reason })
+    expect(parseBashRemote(command)).toEqual({ kind: 'deny', reason: invalid })
+    expect((await $.tool.call({ ...monitor, command })).deny).toBe(reason)
+  }
+  for (const command of [
+    'tail -F "/ssh/web/a|b"', 'cd /ssh/web/logs && grep -E "err|warn" app.log',
+    "cd /ssh/web/logs && grep 'err|warn' app.log", String.raw`cd /ssh/web/logs && tail -F a\|b`,
+  ]) expect(parseMonitorRemote(command)).toEqual({ kind: 'deny', reason: invalid })
+  for (const rest of ['|| grep err', '||| grep err', '| grep err > out', '| grep `echo err`', '| grep $(echo err)',
+    '| grep "$(echo err)"', '| grep "`echo err`"', '| grep "err', '| grep err\n', '| grep err\0']) {
+    expect(parseMonitorRemote(`tail -F /ssh/web/log ${rest}`)).toEqual({ kind: 'deny', reason: invalid })
+  }
+  expect(parseMonitorRemote('tail -F /var/log/app | grep err')).toEqual({ kind: 'local' })
+  expect(local).toBe(0)
+})
+
 test('tail 的普通行数和 -- 后的文件名不触发跟踪', () => {
   for (const args of ['-100 app.log', '+100 app.log', '-- -100f', '-- -10cf', '-- --foll']) {
     const command = `cd /ssh/web/var/log && tail ${args}`
@@ -83,12 +110,45 @@ test('本机命令、测试脚本、引号、JSON 和 heredoc 里的路径不触
     'ls /tmp # /ssh/web/a', 'tail -f /var/log/app # /ssh/web/log', 'ls #note /ssh/web/a',
     'cd -P /tmp && echo /ssh/web/a', 'cd -- /tmp # /ssh/web/app',
     'find /ssh/web/a', 'rg abc /ssh/web/a', 'grep /ssh/web/a local', 'cat /ssh/web/a',
+    'while true; do date; sleep 1; done', 'while :; do date # /ssh/web/a; sleep 1; done',
+    'last=0\nwhile :; do sleep 1; done', 'until test -f /tmp/done; do sleep 1; done',
+    `while :; do echo "/ssh-sudo/web/a"; sleep 1; done`,
+    'while :; do echo "\\$HOME /ssh/web/a"; sleep 1; done',
+    `\n# /ssh/web/a\nwhile :; do printf '%s\\n' '/ssh/web/a'; sleep 1; done`,
+    `last=0\ncat <<'EOF'\n/ssh/web/a\nEOF\nwhile :; do sleep 1; done`,
+    'while :; do cat <<-EOF\n\t/ssh-sudo/web/a\n\tEOF\nsleep 1; done',
+    `until printf '%s' '/ssh/web/a'; do sleep 1; done`,
+    `while :; do cat <<A <<'B'\n/ssh/web/a\nA\n/ssh-sudo/web/b\nB\nsleep 1; done`,
+    'while :; do cat /ssh/bad:name/a /ssh/-bad/a x/ssh/web/a; sleep 1; done',
   ]) {
     expect(parseBashRemote(command)).toEqual({ kind: 'local' })
     expect(parseMonitorRemote(command)).toEqual({ kind: 'local' })
     expect(await $.tool.call({ ...bash, command })).toEqual({ deny: command })
     expect(await $.tool.call({ ...monitor, command })).toEqual({ deny: command })
   }
+})
+
+test('Monitor 拒绝把虚拟路径当本机文件的循环或赋值，Bash 保持本机行为', async ($, on) => {
+  let local = 0
+  on('tool.call', { tool: 'Monitor' }, () => { local++; return { deny: '本机' } })
+  const reason = '/ssh/ 和 /ssh-sudo/ 是虚拟路径，不是本机挂载目录。远端 Monitor 只能以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <命令或简单 while/until 轮询> 开头，复杂脚本请改用 exec。'
+  for (const command of [
+    'last=0\nwhile :; do [ -f /ssh/web/log ]; done',
+    'while true; do cat /ssh/web/log; sleep 1; done',
+    'until [ -f /ssh-sudo/web/done ]; do sleep 1; done',
+    'LOG=/ssh/web/var/log/app.log\nwhile :; do tail -n 1 "$LOG"; sleep 1; done',
+    ` \n# /ssh/other/comment\n  while :; do cat "/ssh-sudo/a.b_1-c/log"; sleep 1; done`,
+    `until; cat '/ssh/web/log'`,
+    `while :; do echo "$(cat '/ssh/web/log')"; sleep 1; done`,
+    `while :; do echo 'ready' > "/ssh/web/log"; sleep 1; done`,
+    `last=0\ncat <<'#EOF'\n/ssh/other/text\n#EOF\nwhile :; do cat /ssh/web/log; sleep 1; done`,
+    `last=0\ncat <<'EOF'\n/ssh/other/text\nEOF\nwhile :; do cat /ssh/web/log; sleep 1; done`,
+  ]) {
+    expect(parseBashRemote(command)).toEqual({ kind: 'local' })
+    expect(parseMonitorRemote(command)).toEqual({ kind: 'deny', reason })
+    expect((await $.tool.call({ ...monitor, command })).deny).toBe(reason)
+  }
+  expect(local).toBe(0)
 })
 
 test('远端开头但语法不支持时直接拒绝，不交给本机', async ($, on) => {
