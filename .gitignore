@@ -12,3 +12,8 @@ dist/
 /.local/
 
 /待办
+.foreman-*
+
+# 评测运行产物
+/eval
+
