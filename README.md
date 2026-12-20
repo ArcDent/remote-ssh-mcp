@@ -2,14 +2,26 @@
 
 给 AI agent 用的远程运维 MCP 服务。说出 `~/.ssh/config` 里的主机别名就能直接干活，不用自己拼 ssh 命令和多层引号。
 
-- **省事稳当**：支持多机并发、标准输入传脚本、主机间内存直传；每次调用独立直连并带心跳保活，半开断链约 45 至 60 秒自动断开，不留僵尸连接。
-- **改坏能回退**：写文件前自动备份到 `~/ops-backups/`，支持写后校验失败自动还原；改防火墙和换 SSH 端口先挂定时回滚，重新登录成功才保留。
-- **默认护栏**：输出里的密码和 token 默认打码，重启、关机、装卸包这类高危命令默认拦截。
-- **配套 Claude Code 插件**：装上 `remote-files` 后，直接用自带的 Read、Edit、Write、Bash、Monitor 操作远端文件和日志，本机不落副本。
+- **减轻LLM运维负担**：
+  - 支持多机并发、标准输入传脚本、主机间内存直传
+  - 每次调用**独立直连**并带**保活**，半开断链约 45 至 60 秒自动断开，不留僵尸连接
+- **全自动备份&回退**：
+  - 写文件前自动备份到 `~/ops-backups/`，支持写后校验失败自动还原
+  - 改防火墙和换 SSH 端口先挂定时回滚，重新登录成功才保留
+- **存在隐私保护机制**：
+  - 输出里的密码和 token 默认打码
+  - 重启、关机、装卸包这类高危命令默认拦截
+- **配套 Claude Code 插件**：
+  - 装上 `remote-files` 后，直接用自带的 Read、Edit、Write、Bash、Monitor 操作远端文件和日志
+  - 本机无需拉取副本，改动后再回传
 
 ## 实测对比
 
-同一套 10 道 Linux 运维题，DeepSeek v4.1 Flash 在三种模式下均 10/10 满分通过。相比只用 Bash 和 SSH，装上 `remote-ssh-mcp` 和 `remote-files` 插件后，每题平均少用 **44%** Token，耗时缩短 **40%**，全程零手敲 `ssh`。
+用同一套 10 道 Linux 运维题，对 DeepSeek v4.1 Flash 进行实际测试，结果如下：
+
+- 在三种模式下均 10/10 满分通过
+- 相比只用 Bash 和 SSH，装上 `remote-ssh-mcp` 和 `remote-files` 插件后，每题平均少用 **44%** Token，耗时缩短 **40%**
+- LLM 全程没有手敲 ssh 命令，因而也规避了可能出现的拼写问题
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-ds-dark.svg">
@@ -70,16 +82,16 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 ## 工具一览
 
-| 工具 | 做什么 | 默认暴露 |
-| --- | --- | --- |
-| `exec` | 跑命令、多机并发、多命令批量执行、容器与 Windows PowerShell 执行 | 是 |
-| `file_write` | 覆盖、追加或局部修改文件，自动备份，支持写后校验失败自动还原 | 是，装插件后默认隐藏 |
-| `pipe` | 主机间内存直传数据，或把本机文件推到主机上 | 是 |
-| `xui_api` | 调用远端 x-ui / 3x-ui 面板接口 | 否 |
-| `reboot` | 重启 Linux 或 Windows 主机并等它回来，支持重启进 BIOS | 否 |
-| `firewall` | 查看和修改 Linux 主机 nftables 防火墙，失联自动回滚 | 否 |
-| `ssh_port` | 迁移 Linux 主机 SSH 端口并同步更新本机配置，失联自动回滚 | 否 |
-| `cf_api` | 从本机调用 Cloudflare API | 否 |
+| 工具           | 做什么                                                           | 默认暴露             |
+| -------------- | ---------------------------------------------------------------- | -------------------- |
+| `exec`       | 跑命令、多机并发、多命令批量执行、容器与 Windows PowerShell 执行 | 是                   |
+| `file_write` | 覆盖、追加或局部修改文件，自动备份，支持写后校验失败自动还原     | 是，装插件后默认隐藏 |
+| `pipe`       | 主机间内存直传数据，或把本机文件推到主机上                       | 是                   |
+| `xui_api`    | 调用远端 x-ui / 3x-ui 面板接口                                   | 否                   |
+| `reboot`     | 重启 Linux 或 Windows 主机并等它回来，支持重启进 BIOS            | 否                   |
+| `firewall`   | 查看和修改 Linux 主机 nftables 防火墙，失联自动回滚              | 否                   |
+| `ssh_port`   | 迁移 Linux 主机 SSH 端口并同步更新本机配置，失联自动回滚         | 否                   |
+| `cf_api`     | 从本机调用 Cloudflare API                                        | 否                   |
 
 服务端另外始终注册供插件内部调用的 `monitor_open`，装插件后对模型自动隐藏。
 
@@ -89,14 +101,14 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 环境变量写在客户端配置的 `env` 里，详细放法见 [docs/tools.md](docs/tools.md)。
 
-| 环境变量 | 说明 |
-| --- | --- |
-| `SSH_MCP_TOOLS` | 不设时暴露 `exec`、`file_write`、`pipe`；可写逗号分隔的工具名，`exec` 总在；设为 `all` 暴露全部 8 个常用工具 |
-| `SSH_MCP_SUDO_PW_DIR` | 各主机 sudo 密码文件目录，按主机别名命名，权限需 600 |
-| `SSH_MCP_CF_TOKEN_DIR` | `cf_api` 令牌文件目录，一文件一令牌，权限需 600 或 400 |
-| `SSH_MCP_HOST_SHELLS` | 主机默认 shell，如 `arcwin=powershell` |
-| `SSH_MCP_ALLOW_POWER` | 设为 `1` 放开重启、关机等电源命令，不影响 `reboot` 工具 |
-| `SSH_MCP_ALLOW_PKG` | 设为 `1` 放开装包、卸包命令 |
+| 环境变量                 | 说明                                                                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `SSH_MCP_TOOLS`        | 不设时暴露 `exec`、`file_write`、`pipe`；可写逗号分隔的工具名，`exec` 总在；设为 `all` 暴露全部 8 个常用工具 |
+| `SSH_MCP_SUDO_PW_DIR`  | 各主机 sudo 密码文件目录，按主机别名命名，权限需 600                                                                   |
+| `SSH_MCP_CF_TOKEN_DIR` | `cf_api` 令牌文件目录，一文件一令牌，权限需 600 或 400                                                               |
+| `SSH_MCP_HOST_SHELLS`  | 主机默认 shell，如 `arcwin=powershell`                                                                               |
+| `SSH_MCP_ALLOW_POWER`  | 设为 `1` 放开重启、关机等电源命令，不影响 `reboot` 工具                                                            |
+| `SSH_MCP_ALLOW_PKG`    | 设为 `1` 放开装包、卸包命令                                                                                          |
 
 ## 适用范围
 
