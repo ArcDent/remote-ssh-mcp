@@ -304,10 +304,13 @@ chmod 600 ~/.config/remote-ssh-mcp/sudo/web1
 | `hostname` | 改连的地址；对端的主机密钥必须和这个别名在 known_hosts 里的记录一致，否则拒绝连接 |
 | `password` | 用密码登录，只试一次；第一次连这台机器时自动记下它的主机密钥 |
 
-- 带 `conn` 时不复用已有连接，每次都重新连，所以换了密钥或密码也能真正验证到。
+- 无论是否带 `conn`，每次调用都建立独立连接，不使用也不加入复用主连接，所以换了密钥或密码也能真正验证到。
 - 改 `hostname` 前，这个别名至少要正常连过一次，known_hosts 里有它的记录，否则工具直接拒绝。
 - `exec` 带 `conn` 时 `host` 只能写一台。
 - 密码登录要求本机 OpenSSH 8.4 或更新。
+- 主服务和配套插件的所有目标连接都显式设置 `ControlMaster=no`、`ControlPath=none`、`ControlPersist=no`，并带 `ServerAliveInterval=15`、`ServerAliveCountMax=3` 协议心跳。半开断链约 45 秒后自动断开。
+- 如果在 `~/.ssh/config` 给目标主机配置了 `ProxyJump` 跳板，目标连接选项不会自动传给跳板进程。请在跳板别名上也自行关闭 `ControlMaster`。
+- 原生 Windows 本机客户端未在真实 Windows 机器上实测。已验证的 Windows 远端执行不代表本机客户端已验证。
 
 ## 超时
 

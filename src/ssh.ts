@@ -16,25 +16,18 @@ export const KILL_GRACE_S = 5;
 /** 命令运行期间发进度的间隔；Cursor 120 秒收不到进度就会丢弃这次调用。 */
 const PROGRESS_INTERVAL_MS = 10_000;
 
-/** %C 不含 ProxyCommand，只靠它，地址相同、走法不同的两台机器会共用一条连接，所以再带上别名。 */
-function controlPath(host: string): string {
-  return join(homedir(), ".ssh", `mcp-${createHash("sha256").update(host).digest("hex").slice(0, 6)}-%C`);
-}
-
-/** 每次调用都加的选项：同一别名复用一条连接，从不交互询问，连不上就尽快失败。 */
-const sshOptions = (host: string) => [
-  "-o", "ControlMaster=auto",
-  "-o", `ControlPath=${controlPath(host)}`,
-  "-o", "ControlPersist=10m",
+/** 每次调用建立独立连接；协议心跳用于发现半开断链。 */
+const SSH_OPTIONS = [
+  "-o", "ControlMaster=no",
+  "-o", "ControlPath=none",
+  "-o", "ControlPersist=no",
+  "-o", "ServerAliveInterval=15",
+  "-o", "ServerAliveCountMax=3",
+  "-o", "ConnectionAttempts=1",
   "-o", "BatchMode=yes",
   "-o", "ConnectTimeout=10",
   "-T",
 ];
-
-/** 关掉发往 `host` 的复用连接；主机重启后这条连接已经断了，不关的话后面的调用会卡在上面。 */
-export function closeMaster(host: string): void {
-  spawnSync("ssh", ["-o", `ControlPath=${controlPath(host)}`, "-O", "exit", "--", host], { stdio: "ignore" });
-}
 
 /** 单次覆盖的连接参数，见 connArgs。 */
 export interface Conn {
@@ -46,7 +39,7 @@ export interface Conn {
   password?: string;
 }
 
-/** connArgs 的结果：放在 sshOptions 前面的 ssh 选项，以及要经 askpass 交给 ssh 的密码。 */
+/** connArgs 的结果：放在 SSH_OPTIONS 前面的 ssh 选项，以及要经 askpass 交给 ssh 的密码。 */
 export interface ConnArgs {
   args: string[];
   password?: string;
@@ -54,13 +47,12 @@ export interface ConnArgs {
 }
 
 /**
- * 把 conn 换成 ssh 选项。ssh 对同一选项只认第一次给的值，这些选项放在 sshOptions 前面，就盖过了那里的
- * 连接复用和 BatchMode。带 conn 时不复用已有连接，否则换了密钥这类参数也会走旧连接，验证不出新参数能不能
- * 连上。跳板必须是 ssh config 里的别名；改 HostName 时，对端的主机密钥必须和 known_hosts 里这个别名原来
- * 的记录一致，保证连上的还是同一台机器。参数不对时抛错。
+ * 把 conn 换成 ssh 选项。ssh 对同一选项只认第一次给的值，这些选项放在 SSH_OPTIONS 前面，
+ * 让密码登录的 BatchMode=no 优先。跳板必须是 ssh config 里的别名；改 HostName 时，对端的主机密钥
+ * 必须和 known_hosts 里这个别名原来的记录一致，保证连上的还是同一台机器。参数不对时抛错。
  */
 export function connArgs(host: string, c: Conn, configPath?: string): ConnArgs {
-  const args = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
+  const args: string[] = [];
   if (c.jump !== undefined) {
     assertHost(c.jump, configPath);
     args.push("-J", c.jump);
@@ -172,8 +164,8 @@ export function clampTimeout(timeoutS?: number): number {
 }
 
 /**
- * sshd 默认每条连接最多 10 个会话（MaxSessions），而发往同一主机的 ssh 调用共用一条连接；超过后
- * ssh 仍能用，但会在标准错误里报警告。超出这个数的调用排队等待。
+ * 限制本机并发子进程和远端 sshd 同时认证的连接数。sshd 的 MaxStartups 默认是 10:30:100，
+ * 同一主机最多同时运行 8 个 ssh，其余排队等待。
  */
 const MAX_SESSIONS_PER_HOST = 8;
 
@@ -249,7 +241,7 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
     }
     const password = opts.conn?.password;
     const askpass = password === undefined ? undefined : tempAskpass();
-    const child = spawn("ssh", [...args, ...sshOptions(host), "--", host, remoteCmd], {
+    const child = spawn("ssh", [...args, ...SSH_OPTIONS, "--", host, remoteCmd], {
       stdio: ["pipe", "pipe", "pipe"],
       env: askpass && { ...process.env, SSH_ASKPASS: askpass.file, SSH_ASKPASS_REQUIRE: "force", [SSH_PW_ENV]: password },
     });
@@ -282,8 +274,7 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
         durationMs: Date.now() - started,
       });
     };
-    // 复用连接时，客户端把输入输出交给主连接，管道要等远端命令结束才关闭；所以这里直接返回，
-    // 不等 "close" 事件。
+    // 取消或超时后立即返回，不再等输出管道关闭。
     const kill = () => {
       child.kill("SIGTERM");
       child.stdout.destroy();
@@ -424,20 +415,62 @@ export function parseProbe(out: string): HostInfo {
 }
 
 const hostInfo = new Map<string, HostInfo>();
+type ProbeInfo = HostInfo & { failure?: SshResult };
+const probing = new Map<string, { controller: AbortController; waiters: number; result: Promise<ProbeInfo> }>();
 
-/**
- * 返回 `host` 的 HostInfo，每台主机只探测一次。连不上主机时探测结果不缓存，放在 `failure` 里返回。带 conn
- * 时探测也按 conn 连，别名本身连不上时照样能探测。
- */
-export async function probeHost(host: string, conn?: ConnArgs, signal?: AbortSignal): Promise<HostInfo & { failure?: SshResult }> {
+function cancelledProbe(): ProbeInfo {
+  return { timeout: false, msys: false, os: "", failure: {
+    code: null, stdout: "", stderr: "", timedOut: false, timeoutS: 15, cancelled: true, durationMs: 0,
+  } };
+}
+
+/** 默认别名共享探测并缓存成功结果；带 conn 时独立探测，不读写别名缓存。 */
+export async function probeHost(host: string, conn?: ConnArgs, signal?: AbortSignal): Promise<ProbeInfo> {
+  if (signal?.aborted) return cancelledProbe();
+  const probe = async (signal?: AbortSignal): Promise<ProbeInfo> => {
+    const cmd = 'timeout --version 2>/dev/null | head -n 1; echo "os=$(uname -s 2>/dev/null)"';
+    const r = await runSsh(host, sh(cmd), { timeoutS: 15, conn, signal });
+    if (r.timedOut || r.cancelled || r.code === 255 || r.code === null) {
+      return { timeout: false, msys: false, os: "", failure: r };
+    }
+    return parseProbe(r.stdout);
+  };
+  if (conn !== undefined) return probe(signal);
   const cached = hostInfo.get(host);
   if (cached) return cached;
-  const probe = 'timeout --version 2>/dev/null | head -n 1; echo "os=$(uname -s 2>/dev/null)"';
-  const r = await runSsh(host, sh(probe), { timeoutS: 15, conn, signal });
-  if (r.timedOut || r.code === 255 || r.code === null) return { timeout: false, msys: false, os: "", failure: r };
-  const info = parseProbe(r.stdout);
-  hostInfo.set(host, info);
-  return info;
+  let pending = probing.get(host);
+  if (!pending) {
+    const controller = new AbortController();
+    const entry = { controller, waiters: 0, result: probe(controller.signal).finally(() => {
+      if (probing.get(host) === entry) probing.delete(host);
+    }) };
+    probing.set(host, pending = entry);
+  }
+  pending.waiters++;
+  let released = false;
+  let abort = () => {};
+  const release = () => {
+    if (released) return;
+    released = true;
+    signal?.removeEventListener("abort", abort);
+    // 最后一个等待者取消时同步移除旧探测，避免同一步重入或迟到的结果写入缓存。
+    if (--pending.waiters === 0 && probing.get(host) === pending) {
+      probing.delete(host);
+      pending.controller.abort();
+    }
+  };
+  const cancelled = signal && new Promise<ProbeInfo>((resolve) => {
+    abort = () => { release(); resolve(cancelledProbe()); };
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    const info = await (cancelled ? Promise.race([pending.result, cancelled]) : pending.result);
+    if (signal?.aborted) return cancelledProbe();
+    if (!info.failure) hostInfo.set(host, info);
+    return info;
+  } finally {
+    release();
+  }
 }
 
 export function shQuote(s: string): string {

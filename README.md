@@ -41,7 +41,9 @@
 
 - 适合在 `~/.ssh/config` 里配好的 Linux 主机上排查问题、改配置。
 - Windows 主机用 `exec` 加 `shell`，可用 `SSH_MCP_HOST_SHELLS` 设成默认；`reboot` 也支持 Windows，其余工具都按 Linux 命令写。
-- Windows PowerShell 5.1 和 pwsh 7 已在 Windows 11（Win32-OpenSSH，默认 shell 为 Git Bash）上实测过。
+- Windows PowerShell 5.1 和 pwsh 7 已在 Windows 11（Win32-OpenSSH，默认 shell 为 Git Bash）上实测过。这指的是 Windows 远端主机，原生 Windows 本机客户端未在真实 Windows 机器上实测。
+- 主服务和配套插件的所有目标 SSH 连接都显式禁用复用，每次调用都建立独立连接。默认带 `ServerAliveInterval=15`、`ServerAliveCountMax=3` 协议心跳，半开断链约 45 秒后自动断开。
+- `ProxyJump` 的跳板进程不会自动继承目标连接选项，请在 `~/.ssh/config` 的跳板别名上也自行关闭 `ControlMaster`。
 - 需要交互式终端的操作（`top`、`vim`）请直接开 ssh。
 
 ## 环境要求

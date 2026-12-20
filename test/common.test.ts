@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { probeHost, runSsh, SUDO_BAD_PW, SUDO_NEED_PW } from "../src/ssh.js";
-import { handleSudoMarkers, pickSudoPassword, runRaw, storedSudoPassword } from "../src/tools/common.js";
+import { handleSudoMarkers, pickSudoPassword, runRaw, storedSudoPassword, type ToolExtra } from "../src/tools/common.js";
 
 vi.mock("../src/hosts.js", () => ({ assertHost: vi.fn() }));
 vi.mock(import("../src/ssh.js"), async (original) => ({ ...await original(), probeHost: vi.fn(), runSsh: vi.fn() }));
@@ -127,4 +127,16 @@ describe("按主机取 sudo 密码", () => {
     handleSudoMarkers(SUDO_BAD_PW, host, { sentPassword: true, stored: a });
     expect(storedSudoPassword(host)).toBeUndefined();
   });
+});
+
+it.each([false, true])("runRaw 的探测透传取消信号，显式 signal 优先（%s）", async (explicit) => {
+  vi.mocked(probeHost).mockClear();
+  vi.mocked(runSsh).mockClear();
+  const extra = { signal: new AbortController().signal } as ToolExtra;
+  const signal = explicit ? new AbortController().signal : undefined;
+  const failure = { code: null, stdout: "", stderr: "", timedOut: false, timeoutS: 15, cancelled: true };
+  vi.mocked(probeHost).mockResolvedValueOnce({ os: "", timeout: false, msys: false, failure });
+  expect(await runRaw("cancel-test", "true", { extra, signal, conn: { port: 2222 } })).toBe(failure);
+  expect(probeHost).toHaveBeenCalledWith("cancel-test", { args: ["-p", "2222"], password: undefined }, signal ?? extra.signal);
+  expect(runSsh).not.toHaveBeenCalled();
 });

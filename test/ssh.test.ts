@@ -19,7 +19,12 @@ const fakeSsh = vi.hoisted(() => ({
   askpass: [] as { status: number | null; stdout: string }[],
   stdins: [] as Promise<Buffer>[],
   queue: [] as (string | Buffer)[],
+  codes: [] as (number | null)[],
+  kills: [] as ReturnType<typeof vi.fn>[],
+  closes: [] as (() => void)[],
+  manual: false,
   stdout: "",
+  delay: 1,
   inspect: undefined as ((args: string[]) => void) | undefined,
 }));
 vi.mock("node:child_process", async (importOriginal) => {
@@ -34,22 +39,35 @@ vi.mock("node:child_process", async (importOriginal) => {
       if (askpass) {
         for (let i = 0; i < 2; i++) fakeSsh.askpass.push(real.spawnSync(askpass, { env: opts.env, encoding: "utf8" }));
       }
+      const kill = vi.fn(() => true);
+      fakeSsh.kills.push(kill);
       const child = Object.assign(new EventEmitter(), {
         stdout: new PassThrough(),
         stderr: new PassThrough(),
         stdin: new PassThrough(),
-        kill: () => true,
+        kill,
       });
       const got: Buffer[] = [];
       child.stdin.on("data", (d: Buffer) => got.push(d));
       fakeSsh.stdins.push(new Promise((resolve) => child.stdin.on("end", () => resolve(Buffer.concat(got)))));
       const out = fakeSsh.queue.shift() ?? fakeSsh.stdout;
-      // 和真的子进程一样，标准输出读完才发 close。
-      child.stdout.on("end", () => setTimeout(() => child.emit("close", 0), 5));
-      setTimeout(() => {
+      const code = fakeSsh.codes.length ? fakeSsh.codes.shift()! : 0;
+      let closed = false;
+      fakeSsh.closes.push(() => {
+        if (closed) return;
+        closed = true;
         child.stdout.end(out);
         child.stderr.end();
-      }, 1);
+        child.emit("close", code);
+      });
+      if (!fakeSsh.manual) {
+        // 和真的子进程一样，标准输出读完才发 close。
+        child.stdout.on("end", () => setTimeout(() => child.emit("close", code), 5));
+        setTimeout(() => {
+          child.stdout.end(out);
+          child.stderr.end();
+        }, fakeSsh.delay);
+      }
       return child;
     },
   };
@@ -95,6 +113,155 @@ describe("probeHost", () => {
     expect(fakeSsh.calls).toHaveLength(1);
     expect(fakeSsh.calls[0].at(-1)).toContain("uname -s");
   });
+
+  it("已取消的探测不读取或清空预热缓存，也不启动 ssh", async () => {
+    fakeSsh.calls.length = 0;
+    fakeSsh.stdout = "os=Linux\n";
+    expect((await probeHost("probe-cached-cancel")).os).toBe("Linux");
+    const controller = new AbortController();
+    controller.abort();
+    expect((await probeHost("probe-cached-cancel", undefined, controller.signal)).failure?.cancelled).toBe(true);
+    expect((await probeHost("probe-cached-cancel")).os).toBe("Linux");
+    expect(fakeSsh.calls).toHaveLength(1);
+  });
+
+  it("同别名首次十个并发调用共享一次探测", async () => {
+    fakeSsh.calls.length = 0;
+    fakeSsh.stdout = "os=Linux\n";
+    const results = await Promise.all(Array.from({ length: 10 }, () => probeHost("probe-concurrent")));
+    expect(results.every((r) => r.os === "Linux")).toBe(true);
+    expect(fakeSsh.calls).toHaveLength(1);
+  });
+
+  it("带 conn 不读写默认缓存，也不共享进行中的默认探测", async () => {
+    fakeSsh.calls.length = 0;
+    fakeSsh.queue.push("os=Linux\n", "os=Darwin\n");
+    const [normal, override] = await Promise.all([
+      probeHost("probe-isolated"), probeHost("probe-isolated", { args: ["-p", "2222"] }),
+    ]);
+    expect(normal.os).toBe("Linux");
+    expect(override.os).toBe("Darwin");
+    for (const args of [["-l", "other"], ["-o", "HostName=localhost"], []]) {
+      fakeSsh.queue.push("os=FreeBSD\n");
+      expect((await probeHost("probe-isolated", { args })).os).toBe("FreeBSD");
+      expect((await probeHost("probe-isolated")).os).toBe("Linux");
+    }
+    expect(fakeSsh.calls).toHaveLength(5);
+    fakeSsh.queue.push("os=Darwin\n", "os=Linux\n");
+    expect((await probeHost("probe-conn-first", { args: [] })).os).toBe("Darwin");
+    expect((await probeHost("probe-conn-first")).os).toBe("Linux");
+    expect(fakeSsh.calls).toHaveLength(7);
+    const controller = new AbortController();
+    const cancelled = probeHost("probe-isolated", { args: [] }, controller.signal);
+    await Promise.resolve();
+    controller.abort();
+    expect((await cancelled).failure?.cancelled).toBe(true);
+    expect(fakeSsh.kills.at(-1)).toHaveBeenCalledOnce();
+    expect((await probeHost("probe-isolated")).os).toBe("Linux");
+  });
+
+  it("一个等待者取消时只退出自己，其他等待者仍得到结果", async () => {
+    fakeSsh.calls.length = fakeSsh.kills.length = 0;
+    const controller = new AbortController();
+    fakeSsh.stdout = "os=Linux\n";
+    const first = probeHost("probe-one-cancel", undefined, controller.signal);
+    const second = probeHost("probe-one-cancel");
+    await Promise.resolve();
+    controller.abort();
+    expect((await first).failure?.cancelled).toBe(true);
+    expect(fakeSsh.kills[0]).not.toHaveBeenCalled();
+    expect((await second).os).toBe("Linux");
+    expect((await probeHost("probe-one-cancel")).os).toBe("Linux");
+    expect(fakeSsh.calls).toHaveLength(1);
+  });
+
+  it.each([1, 2])("全部 %i 个等待者取消时停止底层探测，下次重新探测", async (count) => {
+    fakeSsh.calls.length = fakeSsh.kills.length = 0;
+    const host = `probe-all-cancel-${count}`;
+    const controllers = Array.from({ length: count }, () => new AbortController());
+    const pending = controllers.map((c) => probeHost(host, undefined, c.signal));
+    await Promise.resolve();
+    controllers.forEach((c) => c.abort());
+    expect((await Promise.all(pending)).every((r) => r.failure?.cancelled)).toBe(true);
+    expect(fakeSsh.kills[0]).toHaveBeenCalledOnce();
+    fakeSsh.stdout = "os=Linux\n";
+    expect((await probeHost(host)).os).toBe("Linux");
+    expect(fakeSsh.calls).toHaveLength(2);
+  });
+
+  it("最后一个等待者取消后同一步重入会启动新探测，不接收旧的 255", async () => {
+    fakeSsh.calls.length = fakeSsh.closes.length = 0;
+    fakeSsh.manual = true;
+    fakeSsh.queue.push("os=Darwin\n", "os=Linux\n");
+    fakeSsh.codes.push(255, 0);
+    const controller = new AbortController();
+    try {
+      const old = probeHost("probe-cancel-reenter", undefined, controller.signal);
+      await Promise.resolve();
+      controller.abort();
+      const next = probeHost("probe-cancel-reenter");
+      await Promise.resolve();
+      expect(fakeSsh.calls).toHaveLength(2);
+      fakeSsh.closes.forEach((close) => close());
+      expect((await old).failure?.cancelled).toBe(true);
+      expect((await next).os).toBe("Linux");
+      expect((await probeHost("probe-cancel-reenter")).os).toBe("Linux");
+      expect(fakeSsh.calls).toHaveLength(2);
+    } finally {
+      fakeSsh.closes.forEach((close) => close());
+      fakeSsh.manual = false; fakeSsh.queue.length = fakeSsh.codes.length = 0;
+    }
+  });
+
+  it.each([0, 1, 2, 3, 4, 5, 6, 7, 8])("ssh 正常关闭后经过 %i 个微任务取消，返回结果与缓存状态严格一致", async (ticks) => {
+    fakeSsh.calls.length = fakeSsh.closes.length = 0;
+    fakeSsh.manual = true;
+    const host = `probe-close-cancel-${ticks}`;
+    const controller = new AbortController();
+    fakeSsh.stdout = "os=Linux\n";
+    try {
+      const pending = probeHost(host, undefined, controller.signal);
+      await Promise.resolve();
+      fakeSsh.closes[0]();
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+      controller.abort();
+      const first = await pending;
+      fakeSsh.stdout = "os=Darwin\n";
+      const next = probeHost(host);
+      await Promise.resolve();
+      if (first.failure?.cancelled) {
+        expect(fakeSsh.calls).toHaveLength(2);
+        fakeSsh.closes[1]();
+        expect((await next).os).toBe("Darwin");
+      } else {
+        expect(first.os).toBe("Linux");
+        expect(fakeSsh.calls).toHaveLength(1);
+        expect((await next).os).toBe("Linux");
+      }
+    } finally { fakeSsh.closes.forEach((close) => close()); fakeSsh.manual = false; }
+  });
+
+  it.each([255, null, "timeout"] as const)("失败 %j 不缓存，并发调用后可以重新探测", async (failure) => {
+    vi.useFakeTimers();
+    fakeSsh.calls.length = 0;
+    const host = `probe-failure-${failure}`;
+    if (failure === "timeout") fakeSsh.delay = 16000;
+    else fakeSsh.codes.push(failure);
+    try {
+      const pending = Promise.all([probeHost(host), probeHost(host)]);
+      await vi.advanceTimersByTimeAsync(15000);
+      for (const r of await pending) expect(r.failure).toMatchObject(
+        failure === "timeout" ? { timedOut: true } : { code: failure },
+      );
+      fakeSsh.delay = 1;
+      fakeSsh.stdout = "os=Linux\n";
+      const next = probeHost(host);
+      await vi.advanceTimersByTimeAsync(10);
+      expect((await next).os).toBe("Linux");
+      expect(fakeSsh.calls).toHaveLength(2);
+    } finally { fakeSsh.delay = 1; vi.useRealTimers(); }
+  });
+
 });
 
 describe("connArgs", () => {
@@ -112,9 +279,9 @@ describe("connArgs", () => {
   );
   spawnSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
 
-  it("每个字段生成对应的 ssh 选项，且不复用已有连接", () => {
+  it("每个字段生成对应的 ssh 选项", () => {
     const { args, password } = connArgs("t", { port: 2200, user: "root", identity: key, jump: "j" }, config);
-    expect(args.slice(0, 4)).toEqual(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
+    expect(args.slice(0, 4)).toEqual(["-J", "j", "-p", "2200"]);
     const line = args.join(" ");
     for (const part of ["-J j", "-p 2200", "-l root", `-i ${key} -o IdentitiesOnly=yes`]) expect(line).toContain(part);
     expect(password).toBeUndefined();
@@ -170,13 +337,17 @@ describe("connArgs", () => {
   });
 });
 
-it("同一个别名复用一条连接，别名不同就分开", async () => {
+it("所有目标连接禁用复用，启用心跳，conn 的 BatchMode=no 优先", async () => {
   fakeSsh.calls.length = 0;
   for (const host of ["cm-a", "cm-b", "cm-a"]) await runSsh(host, "true");
-  const paths = fakeSsh.calls.map((c) => c.find((a) => a.startsWith("ControlPath=")));
-  expect(paths[0]).toMatch(/%C$/);
-  expect(paths[2]).toBe(paths[0]);
-  expect(paths[1]).not.toBe(paths[0]);
+  await runSsh("cm-a", "true", { conn: connArgs("cm-a", { password: "pw" }) });
+  for (const call of fakeSsh.calls) {
+    for (const option of ["ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ServerAliveInterval=15",
+      "ServerAliveCountMax=3", "ConnectionAttempts=1", "BatchMode=yes", "ConnectTimeout=10"]) expect(call).toContain(option);
+    expect(call).toContain("-T");
+    expect(call).not.toContain("ControlMaster=auto");
+  }
+  expect(fakeSsh.calls[3].filter((a) => a.startsWith("BatchMode="))).toEqual(["BatchMode=no", "BatchMode=yes"]);
 });
 
 describe("runSsh 带密码", () => {
@@ -184,8 +355,8 @@ describe("runSsh 带密码", () => {
     fakeSsh.calls.length = 0;
     fakeSsh.envs.length = 0;
     fakeSsh.askpass.length = 0;
-    await runSsh("conn-pw", "true", { conn: { args: ["-o", "ControlPath=none"], password: "s3cret" } });
-    expect(fakeSsh.calls[0].slice(0, 3)).toEqual(["ssh", "-o", "ControlPath=none"]);
+    await runSsh("conn-pw", "true", { conn: connArgs("conn-pw", { password: "s3cret" }) });
+    expect(fakeSsh.calls[0].slice(0, 3)).toEqual(["ssh", "-o", "BatchMode=no"]);
     expect(fakeSsh.calls[0].join(" ")).not.toContain("s3cret");
     const env = fakeSsh.envs[0]!;
     expect(env.SSH_ASKPASS_REQUIRE).toBe("force");

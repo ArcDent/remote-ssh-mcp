@@ -39,7 +39,7 @@ const inputSchema = {
   pswd: sudoArgs.pswd.describe("sudo 要的密码，一般是登录用户自己的；只试一次。服务存了这台主机的密码时会自动用，不用传"),
   conn: connArg.describe(
     "这次单独改连接参数，只能配一台主机：port、user、identity（本机私钥路径，只用这把）、jump（跳板，须是上面的别名）、" +
-      "hostname（改连的地址，对端主机密钥须和该别名记录的一致）、password（密码登录，只试一次）。带 conn 时不复用已有连接",
+      "hostname（改连的地址，对端主机密钥须和该别名记录的一致）、password（密码登录，只试一次）",
   ),
 };
 

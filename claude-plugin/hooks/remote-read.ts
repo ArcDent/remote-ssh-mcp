@@ -42,7 +42,8 @@ async function readRemoteBinary($: EngineInterface, host: string, path: string, 
   if (!/^\d+$/.test(size)) return { deny: `读不到 ${label}。${check.out}` }
   if (Number(size) > maxBytes) return { deny: `${label} 超过 ${maxBytes / 1048576} MiB，不能直接读取。` }
   const p = quote(path)
-  const got = await $.process.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', host,
+  const got = await $.process.run(['ssh', '-T', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no',
+    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectionAttempts=1', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', host,
     `[ -f ${p} ] && : < ${p} || exit 1; head -c ${maxBytes + 1} < ${p} | base64 | tr -d '\\r\\n'`], { timeoutMs: 120000 })
   if (got.exitCode !== 0) return { deny: `读不到 ${label}。${got.stderr}` }
   const base64 = got.stdout

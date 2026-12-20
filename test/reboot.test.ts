@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { powershellCommand } from "../src/shell.js";
-import { closeMaster, probeHost } from "../src/ssh.js";
+import { connArgs, probeHost } from "../src/ssh.js";
 import { runRaw, type ToolExtra } from "../src/tools/common.js";
 import {
   hostKind, LINUX_FIRMWARE_PREP, linuxStartScript, reboot, rebootLater, waitForBoot, waitForFirmware,
@@ -12,7 +12,7 @@ import {
 } from "../src/tools/reboot.js";
 
 vi.mock("../src/hosts.js", () => ({ assertHost: vi.fn() }));
-vi.mock(import("../src/ssh.js"), async (original) => ({ ...await original(), closeMaster: vi.fn(), probeHost: vi.fn() }));
+vi.mock(import("../src/ssh.js"), async (original) => ({ ...await original(), probeHost: vi.fn() }));
 vi.mock(import("../src/tools/common.js"), async (original) => ({ ...await original(), runRaw: vi.fn() }));
 
 // 假时钟：sleep 只把时间往前拨，不真等。
@@ -171,7 +171,7 @@ describe("reboot 按系统执行", () => {
     expect(r.content[0].text).toBe("Windows 主机不用 sudo，已忽略 sudo 和 pswd。\nexit=5\n[stderr]\nshutdown.exe exited with 5");
     expect(runRaw).toHaveBeenCalledTimes(1);
     expect(runRaw).toHaveBeenCalledWith(host, powershellCommand("powershell", windowsRebootScript(true)), { posix: false, conn: undefined, extra });
-    expect(closeMaster).not.toHaveBeenCalled();
+    expect(probeHost).toHaveBeenCalledWith(host, undefined, extra.signal);
   });
 
   it("Linux 起始命令失败时保留退出码和报错，并标成错误", async () => {
@@ -206,6 +206,16 @@ describe("reboot 按系统执行", () => {
     expect(r.content[0].text).toBe("等了 30 秒主机一直没掉线，重启命令可能没生效。" + (os === "Linux" ? warning : ""));
   });
 
+  it("带 conn 时启动探测和重启后的查询保留实际参数与取消信号", async () => {
+    const conn = { port: 2222, user: "other" };
+    vi.mocked(probeHost).mockResolvedValue({ timeout: false, msys: false, os: "Linux" });
+    vi.mocked(runRaw).mockResolvedValueOnce(result(0, "old-id")).mockResolvedValueOnce(result(0, "new-id"))
+      .mockResolvedValueOnce(result(0, "none"));
+    expect((await reboot({ host, wait: 30, conn }, extra)).isError).not.toBe(true);
+    expect(probeHost).toHaveBeenCalledWith(host, connArgs(host, conn), extra.signal);
+    expect(runRaw).toHaveBeenNthCalledWith(2, host, "cat /proc/sys/kernel/random/boot_id", { conn, extra, timeoutS: 15 });
+  });
+
   it("Windows 新连接读开机时长，回来后排除退出码为 1077 的服务", async () => {
     vi.useFakeTimers();
     vi.mocked(probeHost).mockResolvedValue({ timeout: true, msys: true, os: "MSYS_NT-10.0" });
@@ -217,8 +227,7 @@ describe("reboot 按系统执行", () => {
     await vi.advanceTimersByTimeAsync(5000);
     const r = await pending;
     expect(r.content[0].text).toBe("Windows 主机不用 sudo，已忽略 sudo 和 pswd。\n重启完成：约 5 秒后回来，开机时长已清零。\nexit=0\nnone");
-    expect(closeMaster).toHaveBeenCalledWith(host);
-    expect(runRaw).toHaveBeenNthCalledWith(2, host, powershellCommand("powershell", WINDOWS_UPTIME), { posix: false, timeoutS: 15, conn: {}, extra });
+    expect(runRaw).toHaveBeenNthCalledWith(2, host, powershellCommand("powershell", WINDOWS_UPTIME), { posix: false, timeoutS: 15, conn: undefined, extra });
     const after = vi.mocked(runRaw).mock.calls[3][1];
     const query = Buffer.from(after.split(" ").at(-1)!, "base64").toString("utf16le");
     expect(query).toContain("LastBootUpTime");

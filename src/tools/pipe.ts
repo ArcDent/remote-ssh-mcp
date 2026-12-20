@@ -60,9 +60,13 @@ async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise
   }
   // 两端都先连上再开始传：来源连不上时，去处会收到空的输入，`cat > 文件` 这类命令就把文件清空了。
   for (const e of ends) {
-    const probe = await probeHost(e.host, e.conn && connArgs(e.host, e.conn));
+    const probe = await probeHost(e.host, e.conn && connArgs(e.host, e.conn), extra.signal);
     if (probe.failure) return formatResult(probe.failure, a.max_chars, a.redact);
   }
+
+  if (extra.signal?.aborted) return formatResult({
+    code: null, stdout: "", stderr: "", timedOut: false, timeoutS: clampTimeout(a.timeout), cancelled: true, durationMs: 0,
+  }, a.max_chars, a.redact);
 
   const timeoutS = clampTimeout(a.timeout);
   const onTick = progressReporter(extra, timeoutS);
@@ -106,6 +110,9 @@ async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise
 
 /** 把本机文件写进 tap；结果按 SshResult 的样子返回，好和去处的结果一起格式化。 */
 function readLocal(file: string, tap: Tap, timeoutS: number, signal: AbortSignal): Promise<SshResult> {
+  if (signal.aborted) return Promise.resolve({
+    code: 1, stdout: "", stderr: "传输中途停止，文件没读完\n", timedOut: false, timeoutS, durationMs: 0,
+  });
   const started = Date.now();
   return new Promise((resolve) => {
     const rs = createReadStream(file);
