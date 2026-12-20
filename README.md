@@ -74,9 +74,17 @@ Cursor 把上面的 JSON 加进 `~/.cursor/mcp.json`，环境变量写在同级�
 claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 ```
 
-- **支持能力**：Read 文本、图片、PDF 和 `.ipynb`；Edit、Write 改写文件并自动备份；Bash 跑单机前台简单命令；Monitor 实时流式盯日志。
-- **工具可见性**：装上插件后默认对模型隐藏 `file_write` 和 `monitor_open`，写入统一走 Edit 和 Write；需要 `after` 自动回滚、追加写或显式传密码时，在插件设置里打开 `showFileWrite` 即可恢复。
-- **版本要求**：Claude Code 2.1.352 及以上；本服务需在 Claude Code 里命名为 `remote-ssh`，完整使用远端 Monitor 需服务端 0.5.3 及以上；远端目标需为 Linux 主机。
+- **支持能力**：
+  - Read 文本、图片、PDF 和 `.ipynb`
+  - Edit、Write 改写文件并自动备份；Bash 跑单机前台简单命令
+  - Monitor 实时流式盯日志
+- **工具可见性**：
+  - 装上插件后默认对模型隐藏 `file_write` 和 `monitor_open`，写入统一走 Edit 和 Write
+  - 需要 `after` 自动回滚、追加写或显式传密码时，在插件设置里打开 `showFileWrite` 即可恢复
+- **版本要求**：
+  - Claude Code 2.1.352 及以上
+  - 本服务需在 Claude Code 里命名为 `remote-ssh`，完整使用远端 Monitor 需服务端 0.5.3 及以上
+  - 远端目标需为 Linux 主机
 
 路径写法、权限配置与限制见 [claude-plugin/README.md](claude-plugin/README.md)。
 
@@ -95,7 +103,10 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 服务端另外始终注册供插件内部调用的 `monitor_open`，装插件后对模型自动隐藏。
 
-未默认暴露的工具通过 `SSH_MCP_TOOLS` 按需开启。Claude Code 按需加载工具说明，可以直接设为 `all`；Codex 开场全量加载，建议只开用得到的工具。各工具参数与返回格式见 [docs/tools.md](docs/tools.md)。
+未默认暴露的工具通过 `SSH_MCP_TOOLS` 按需开启
+
+- Claude Code 按需加载工具说明，可以直接设为 `all`
+- Codex 开场全量加载，建议只开用得到的工具。各工具参数与返回格式见 [docs/tools.md](docs/tools.md)。
 
 ## 配置
 
@@ -112,7 +123,8 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 ## 适用范围
 
-- 主力支持 `~/.ssh/config` 里的 Linux 主机；Windows 远端主机支持 `exec` 和 `reboot`，原生 Windows 本机客户端未在真机实测。
+- 主力支持 `~/.ssh/config` 里的 Linux 主机
+- Windows 远端主机支持 `exec` 和 `reboot`，原生 Windows 本机客户端未在真机实测。
 - 需要交互式终端的操作如 `top`、`vim` 请直接开 ssh。
 - 独立直连参数、跳板 `ProxyJump` 关闭复用提醒与安全边界见 [docs/tools.md](docs/tools.md#单次改连接参数) 和 [docs/tools.md](docs/tools.md#危险命令拦截)。
 
