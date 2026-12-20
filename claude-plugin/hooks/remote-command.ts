@@ -142,9 +142,57 @@ function beforeComment(args: string) {
   return args
 }
 
+function monitorHasPipe(args: string) {
+  let quoted = '', hasPipe = false
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i]!
+    if (quoted === "'") {
+      if (c === "'") quoted = ''
+      continue
+    }
+    if (c === '\\') { i++; continue }
+    if (c === '`' || (c === '$' && args[i + 1] === '(')) return false
+    if (quoted) {
+      if (c === quoted) quoted = ''
+      continue
+    }
+    if (c === "'" || c === '"') { quoted = c; continue }
+    if (c === '<' || c === '>') return false
+    if (c === '|') {
+      const start = i
+      while (args[i + 1] === '|') i++
+      if (i === start) hasPipe = true
+    }
+  }
+  return !quoted && hasPipe
+}
+
+function monitorUsesVirtualPath(command: string) {
+  const lines = command.split(/\r?\n/)
+  if (!/^(?:(?:while|until)(?:\s|;)|[A-Za-z_][A-Za-z0-9_]*=)/.test(lines.map(beforeComment).join('\n').trimStart())) return false
+  let heredocs: string[] = []
+  for (const line of lines) {
+    if (heredocs.length) {
+      if (line.trim() === heredocs[0]) heredocs.shift()
+      continue
+    }
+    // 打印的静态引号文本不是文件引用，重定向和命令替换仍要检查。
+    const code = beforeComment(line).replace(/'[^']*'|"(?:[^"\\]|\\.)*"|((?:^|[;&|]|\b(?:do|while|until))\s*(?:echo|printf)\s+(?:[^;&|<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)/g,
+      (text, printed) => printed ? text.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g,
+        quoted => quoted.startsWith("'") || !/[$`]/.test(quoted.replace(/\\./g, '')) ? '' : quoted) : text)
+    if (/(?:^|[\s'"=:])\/ssh(?:-sudo)?\/[A-Za-z0-9][A-Za-z0-9_.-]*\//.test(code)) return true
+    heredocs = [...code.matchAll(/'[^']*'|"(?:[^"\\]|\\.)*"|<<-?[ \t]*(?:'([^']+)'|"([^"]+)"|([^\s'"<>;&|]+))/g)]
+      .flatMap(m => m[1] ?? m[2] ?? m[3] ?? [])
+  }
+  return false
+}
+
 function parse(command: string, monitor: boolean): Route {
   const start = /^\s*(cd|ls|head|tail)[ \t]+/.exec(command)
-  if (!start || (monitor && !['cd', 'tail'].includes(start[1]!))) return local
+  if (!start || (monitor && !['cd', 'tail'].includes(start[1]!))) {
+    if (monitor && monitorUsesVirtualPath(command)) return { kind: 'deny', reason: '/ssh/ 和 /ssh-sudo/ 是虚拟路径，不是本机挂载目录。远端 Monitor 只能以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <命令或简单 while/until 轮询> 开头，复杂脚本请改用 exec。' }
+    return local
+  }
   const tool = start[1]!
   let args = beforeComment(command.slice(start[0].length))
   // 只认命令开头的路径参数，不扫描本机脚本、heredoc 或其他命令的内容。
@@ -155,6 +203,9 @@ function parse(command: string, monitor: boolean): Route {
   }
   const path = /^(?:(?:[^\s'"|;&<>]|'[^'\r\n]*'|"[^"\r\n]*")+[ \t]+)*?(?=['"]?\/ssh(?:-sudo)?\/)/.exec(args)
   if (!path) return local
+  if (monitor && !/[\r\n\0]/.test(command) && monitorHasPipe(args)) {
+    return { kind: 'deny', reason: '远端 Monitor 不支持管道，请去掉 | 后直接监控原文件，例如 tail -F /ssh/<别名>/<路径>；需要复杂过滤请改用 exec。' }
+  }
   if (/[\r\n\0]/.test(command) || /[|<>`]|\$\(/.test(args)) return invalid
   if (tool === 'cd') return inDirectory(args, monitor)
   const at = location(args.slice(path[0].length).trimEnd())
