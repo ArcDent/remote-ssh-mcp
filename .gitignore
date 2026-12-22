@@ -6,6 +6,9 @@ dist/
 /TODOLIST-DONE.md
 /todolist-done/
 /openspec/
+/HANDOFF.md
+/.claude/
+/.agents/
 
 # 本机工具目录
 /.serena/
