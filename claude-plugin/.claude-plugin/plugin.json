@@ -1,5 +1,6 @@
 {
   "name": "remote-files",
+  "version": "0.0.0-dev",
   "description": "在 Claude Code 里用 Read、Edit、Write 直接读写 ~/.ssh/config 里那些主机上的文件，本机不落文件",
   "author": { "name": "ArcDent" },
   "license": "MIT",

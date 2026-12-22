@@ -1,4 +1,5 @@
 # 推送 v 开头的 tag（如 v0.5.0）时：按 tag 写版本号，构建测试，发布到 npm，再建 GitHub Release
+# remote-files 插件跟着一起发：市场清单里的下载地址永远指向最新 Release 的 remote-files.zip，没打 tag 的改动不会到用户手里
 name: Release
 
 on:
@@ -36,10 +37,27 @@ jobs:
       - run: npm test
       - run: npm pack
 
+      # 插件和 npm 包用同一个版本号，仓库里的也只是占位
+      - name: 按 tag 写插件版本号
+        run: |
+          jq --arg version "${GITHUB_REF_NAME#v}" '.version = $version' claude-plugin/.claude-plugin/plugin.json > plugin.json
+          mv plugin.json claude-plugin/.claude-plugin/plugin.json
+
+      - run: npm install -g @anthropic-ai/claude-code
+      - run: claude plugin validate --strict claude-plugin
+      - run: claude plugin test claude-plugin
+
+      # 只装入库的文件，测试时生成的不带
+      - name: 打包插件
+        working-directory: claude-plugin
+        run: git ls-files | zip ../remote-files.zip -@
+
       - uses: actions/upload-artifact@v7
         with:
           name: package
-          path: "*.tgz"
+          path: |
+            *.tgz
+            remote-files.zip
 
   npm:
     name: 发布到 npm
@@ -71,7 +89,7 @@ jobs:
         with:
           name: package
 
-      - run: gh release create "$GITHUB_REF_NAME" ./*.tgz --verify-tag --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" ./*.tgz remote-files.zip --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
