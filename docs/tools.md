@@ -7,6 +7,8 @@
 - 每个工具的完整参数用 `npm run call -- --list --json` 查看
 - `exec`、`file_write`、`xui_api` 返回的第一行是 `exit=` 加退出码，后面是命令输出；其余工具返回什么见各自一节
 - 输出太长时只保留开头和结尾，默认每路输出（标准输出、标准错误各算一路）最多 4000 字符，可用 `max_chars` 调整
+- 每路输出最多收 8 MB，再多就只收开头和结尾各 4 MB，结果末尾写明少收了多少字节。要完整的大文件就在主机上先过滤，或用 `pipe` 搬走
+- 输出整个是 JSON 时会去掉多余的空白，数字、重复的键都原样保留
 
 ## exec
 
@@ -27,6 +29,7 @@
 
 - `cmds` 和数组形式的 `host` 可以一起用，一次最多 20 段；同一台主机最多同时开 8 个 ssh 会话，多出的排队。
 - `stdin` 只能配 `cmd`，不能和 `cmds` 一起传。
+- 同一台主机跑几段、又要用 sudo 密码或 `conn.password` 时，先单独验证一次密码。密码不对就一段都不跑，免得连错几次把账号锁住。
 
 ## file_write
 
@@ -38,6 +41,15 @@
 
 - 每个 `old` 的内容必须在文件里刚好出现一次，否则工具报错并写明出现了几次，文件不会被改动。要把每一处都换掉，就在这一项里加 `"all": true`。
 - 工具在本机算好替换再写回，写之前核对文件在这期间没被改过，然后照常先备份、再整体替换。只支持 1 MB 以内的 UTF-8 文本文件。
+
+下面这些情况直接报错，原文件不变：
+
+| 原因 | 怎么办 |
+|---|---|
+| 登录用户没权限读要改的文件 | 带 `sudo: true` |
+| 登录用户能替换文件，但保留不了原来的属主和属组 | 带 `sudo: true`。Windows 主机不查这一项 |
+| 内容传到一半断线，主机没收全 | 重试 |
+| 路径是目录，或不是普通文件 | 换成文件路径 |
 
 整份写时用 `mode` 选怎么写：
 
@@ -57,7 +69,8 @@
 |---|---|
 | `after` 退出码是 0 | 命令的输出放进结果 |
 | `after` 退出码不是 0 | 放回原文件，原来没有这个文件就删掉新写的，再把命令跑一次让旧内容重新生效，然后报错 |
-| `after` 跑了 300 秒还没结束 | 停掉命令，放回原文件，然后报错。新内容可能已经被服务加载，要自己检查 |
+| `after` 跑了 300 秒还没结束 | 停掉命令，不理会停止信号的也会强制结束，再放回原文件并报错。新内容可能已经被服务加载，要自己检查 |
+| 主机没有 GNU `timeout`，如 busybox、macOS | 300 秒的限制不起作用，命令卡住时不会自动放回原文件 |
 | `after` 是重启、装包这类危险命令 | 和 `exec` 一样拦下，文件不会被改动 |
 | 和 `mode: append` 一起传 | 直接报错，文件不会被改动 |
 
@@ -97,7 +110,7 @@
 ```
 
 - 两端各自可带 `sudo`、`pswd`、`conn`，写在 `from` 或 `to` 里面。
-- 两端都连得上才开始传。
+- 每次都先重新连一次两端，有一端连不上就不启动任何命令，去处的文件不会被清空。
 - 来源中途失败时，去处收到的是已经传出的那部分，可能是空的，`cat > 文件` 会留下不完整的文件，写之前最好先确认来源命令没问题。
 - 去处先结束时，工具会停掉来源。
 - `to.cmd` 是 `sh`、`bash -s` 这类从标准输入读脚本的命令时，来源只能是本机文件，脚本先过危险命令检查，最大 1 MB。
@@ -274,6 +287,7 @@ chmod 600 ~/.config/remote-ssh-mcp/sudo/web1
 | sudo 要密码，没传 `pswd`，有密码文件 | 读取这台主机的密码文件，以 root 身份运行 |
 | sudo 要密码，没传 `pswd`，没有密码文件 | 立即失败，提示 agent 请用户把密码存进这个目录，或向用户要密码后带 `pswd` 重试 |
 | `pswd` 错了 | 失败，只试一次，不会连错几次把账号锁住 |
+| 登录用户只有个别命令免密 | 失败，提示 agent 不带 `sudo: true`，直接在命令里写 `sudo -n <命令>`。`sudo -n -l` 能看到是哪些命令 |
 | 密码文件里的密码被 sudo 拒绝 | 调用失败，返回中文提示请用户更新这个文件；服务在这次运行期间停用这个文件，文件改过之后才会再读，免得连错几次把账号锁住 |
 | 密码文件权限不是 600 或 400 | 调用时报错并提示 `chmod 600` |
 | 非 root 登录，主机没装 sudo | 失败，`exit=127` |
@@ -314,7 +328,7 @@ chmod 600 ~/.config/remote-ssh-mcp/sudo/web1
 
 ## 超时
 
-`exec` 和 `pipe` 的 `timeout` 可设 1 到 3600 秒，默认 60 秒。运行期间每 10 秒向客户端报一次进度，免得长命令被 agent 丢弃。
+`exec` 和 `pipe` 的 `timeout` 可设 1 到 3600 秒，默认 60 秒。排队和运行期间每 10 秒向客户端报一次进度，免得长命令被 agent 丢弃。
 
 到点后远端命令会不会真的停下，分为以下情况：
 
@@ -335,9 +349,9 @@ chmod 600 ~/.config/remote-ssh-mcp/sudo/web1
 | 环境变量 | 设为 `1` 才放开的命令 |
 |---|---|
 | `SSH_MCP_ALLOW_POWER` | 电源类命令：reboot、shutdown、poweroff、halt、`init 0/6`、`systemctl reboot/poweroff/halt`、`systemctl start poweroff.target`、写 `/proc/sysrq-trigger`、`wpeutil reboot` 等，PowerShell 下还有 Restart-Computer、Stop-Computer。命令名不分大小写，`shutdown.exe` 也算。`reboot` 工具不受它影响；开了 `reboot` 时，普通重启和重启进 BIOS 会提示改用它，见「reboot」。 |
-| `SSH_MCP_ALLOW_PKG` | 装包类命令：apt / apt-get / aptitude / yum / dnf / apk 的 install、remove、purge、upgrade 等，`dpkg -i/-r/-P/--configure`（只模拟的 `apt-get -s` 等不拦），以及 Windows 的 choco / winget / scoop 的 install、uninstall、upgrade 和 msiexec /i /x；PowerShell 下还有 Install-Package 等。 |
+| `SSH_MCP_ALLOW_PKG` | 装包类命令：apt / apt-get / aptitude / yum / dnf / apk 的 install、remove、purge、upgrade 等，yum / dnf 的 update、groupinstall、distro-sync 等，`dpkg -i/-r/-P/--configure`（只模拟的 `apt-get -s` 等不拦），以及 Windows 的 choco / winget / scoop 的 install、uninstall、upgrade 和 msiexec /i /x；PowerShell 下还有 Install-Package 等。 |
 
-- 只演示不执行的装包命令放行：apt / apt-get / aptitude 带 `-s`、`--simulate`、`--dry-run`、`--just-print`、`--no-act` 时不拦。
+- 只演示不执行的装包命令放行：apt / apt-get / aptitude 带 `-s`、`--simulate`、`--dry-run`、`--just-print`、`--no-act` 时不拦。只刷新索引的 `apt-get update`、`apk update` 和只查询的 `command -v reboot` 也放行。
 - `cmd` 是 `sh`、`bash -s` 这类从标准输入读脚本的命令时，`stdin` 里的脚本同样要过危险命令检查。`pipe` 的去处是这类命令时，来源只能是本机文件，好先检查脚本。
 
 ## 安全
