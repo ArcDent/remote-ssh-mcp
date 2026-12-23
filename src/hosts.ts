@@ -79,12 +79,17 @@ function collect(file: string, hosts: Set<string>, seen: Set<string>, files?: Ma
   }
   files?.set(file, text);
   for (const raw of text.split(/\r?\n/)) {
-    const line = (files ? raw.replace(/\s+#.*$/, "") : raw).trim();
+    const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const m = /^(\S+?)(?:\s*=\s*|\s+)(.*)$/.exec(line);
+    const m = /^(\S+?)(?:\s*=|(?=\s))(.*)$/.exec(line);
     if (!m) continue;
     const key = m[1].toLowerCase();
-    const args = m[2].split(/\s+/).map((a) => a.replace(/^"(.*)"$/, "$1")).filter(Boolean);
+    const args: string[] = [];
+    for (const [word, quoted, single, comment] of m[2].matchAll(/"([^"]*)"|'([^']*)'|(\s#)|\S+/g)) {
+      if (comment) break;
+      const arg = quoted ?? single ?? word;
+      if (arg) args.push(arg);
+    }
     if (key === "host") {
       for (const pattern of args) {
         if (!/[*?!]/.test(pattern)) hosts.add(pattern);
