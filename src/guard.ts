@@ -19,6 +19,10 @@ const PKG_SUBCOMMANDS = new Set([
   "install", "reinstall", "remove", "purge", "autoremove", "upgrade", "dist-upgrade",
   "full-upgrade", "add", "del", "erase", "downgrade",
 ]);
+const DNF_SUBCOMMANDS = new Set([
+  "update", "upgrade-minimal", "update-minimal", "localinstall", "groupinstall", "groupupdate", "groupremove",
+  "distro-sync", "swap", "group install", "group upgrade", "group remove",
+]);
 /** 只演示、不真正执行的 apt 选项。 */
 const APT_SIMULATE = new Set(["--simulate", "--dry-run", "--just-print", "--no-act", "--recon"]);
 const DPKG_FLAGS = /^(-i|-r|-P|--install|--remove|--purge|--configure|--unpack)$/;
@@ -27,6 +31,8 @@ const WIN_PKG_SUBCOMMANDS = new Set(["install", "uninstall", "upgrade", "update"
 /** msiexec 的安装和卸载开关；Git Bash 下要写 `//i`，否则 `/i` 会被转成路径。 */
 const MSIEXEC_FLAGS = /^(-|\/\/?)(i|x|package|uninstall)$/i;
 const SHELLS = new Set(["sh", "bash", "dash", "zsh", "ash"]);
+const REDIRECT = /^(?:\d*(?:<<<|<<-?|<>|[<>]&|>\||>>?|<)|&>>?)/;
+const PS_ASSIGN = /^(?:\[[\w.]+\]\s*)?\$[\w:]+\s*=\s*/;
 /** Windows PowerShell 里带值的选项，分全名和别名两组；全名写成任何不会混淆的前缀也认。 */
 const PS_VALUE_OPTS = [
   "executionpolicy", "outputformat", "inputformat", "windowstyle", "version", "configurationname",
@@ -51,6 +57,13 @@ const WRAPPERS = new Map<string, ValueOpts>([
   ["nice", opts("n", "adjustment")],
   ["ionice", opts("cnp", "class", "classdata", "pid")],
   ["timeout", opts("sk", "signal", "kill-after")],
+  ["nsenter", opts("tNSG", "target", "net-socket", "setuid", "setgid")],
+  ["systemd-run", opts("HMCupE", "host", "machine", "capsule", "unit", "property", "description", "slice", "expand-environment",
+    "service-type", "uid", "gid", "nice", "working-directory", "root-directory", "setenv", "output", "json", "job-mode", "background",
+    "path-property", "socket-property", "on-active", "on-boot", "on-startup", "on-unit-active", "on-unit-inactive", "on-calendar", "timer-property")],
+  ["chroot", opts("", "userspec", "groups")],
+  ["flock", opts("wE", "timeout", "wait", "conflict-exit-code", "start", "length", "fd")],
+  ["coproc", NO_OPTS],
   ["xargs", opts("adEILnPs", "arg-file", "delimiter", "max-lines", "max-args", "max-procs", "max-chars", "process-slot-var")],
   ["stdbuf", opts("ioe", "input", "output", "error")],
   ["env", opts("uC", "unset", "chdir")],
@@ -162,8 +175,12 @@ function classify(name: string, rest: string[], depth: number): Danger[] {
   if (name === "dpkg" && rest.some((a) => DPKG_FLAGS.test(a))) return [{ kind: "pkg", word: "dpkg" }];
   if (PKG.has(name) && name !== "dpkg") {
     const apt = APT.has(name);
-    const [sub] = positionals(rest, apt ? APT_OPTS : NO_OPTS);
+    const [sub, action] = positionals(rest, apt ? APT_OPTS : NO_OPTS);
     if (sub && PKG_SUBCOMMANDS.has(sub) && !(apt && simulates(rest))) return [{ kind: "pkg", word: `${name} ${sub}` }];
+    if (name === "dnf" || name === "yum") {
+      const verb = sub === "group" ? `group ${action}` : sub;
+      if (DNF_SUBCOMMANDS.has(verb)) return [{ kind: "pkg", word: `${name} ${verb}` }];
+    }
   }
   const arg = rest.find((a) => !/^[-/]/.test(a))?.toLowerCase();
   if (name === "wpeutil" && (arg === "reboot" || arg === "shutdown")) return [{ kind: "power", word: `wpeutil ${arg}` }];
@@ -207,20 +224,23 @@ function simulates(rest: string[]): boolean {
   return rest.some((a) => APT_SIMULATE.has(a) || (/^-[a-zA-Z]+$/.test(a) && a.includes("s")));
 }
 
-/**
- * 看 shell 是怎么启动的：短选项里含 `c`（`-c`、`-lc`、`-ec`）时 `dashC` 为 true，这时 `script`
- * 是第一个不是选项的参数。`-o`、`+o`、`-O` 带值。
- */
-function shellArgs(rest: string[]): { dashC: boolean; script?: string } {
-  let dashC = false;
-  for (let i = 0; i < rest.length; i++) {
+/** -c 后的第一个位置参数是命令，-s 后的是脚本参数，其他情况下是脚本文件。 */
+function shellArgs(rest: string[]): { stdin: boolean; script?: string } {
+  let dashC = false, dashS = false, i = 0;
+  for (; i < rest.length; i++) {
     const a = rest[i];
-    if (a === "--") return { dashC, script: dashC ? rest[i + 1] : undefined };
-    if (/^[-+][oO]$/.test(a)) i++;
-    else if (/^[-+][a-zA-Z]+$/.test(a)) dashC ||= a[0] === "-" && a.includes("c");
-    else if (!a.startsWith("--")) return { dashC, script: dashC ? a : undefined };
+    if (a === "--") { i++; break; }
+    const redirect = !dashC && REDIRECT.exec(a);
+    if (redirect) {
+      if (a === redirect[0]) i++;
+    } else if (/^[-+][oO]$/.test(a)) i++;
+    else if (/^[-+][a-zA-Z]+$/.test(a)) {
+      dashC ||= a[0] === "-" && a.includes("c");
+      dashS ||= a[0] === "-" && a.includes("s");
+    } else if (!a.startsWith("--")) break;
   }
-  return { dashC };
+  if (dashC) return { stdin: false, script: rest[i] };
+  return { stdin: dashS || rest[i] === undefined || rest[i] === "-" || rest[i] === "/dev/stdin" };
 }
 
 /** su 要运行的命令：-c 或 --command 的值（`-lc cmd` 也算）；只开登录 shell 时返回 undefined。 */
@@ -269,7 +289,9 @@ const PS_PKG = new Set(["install-package", "uninstall-package", "add-appxpackage
 export function findPwshDangers(cmd: string, depth = 0): Danger[] {
   const found: Danger[] = [];
   for (const seg of segments(cmd, true)) {
-    const words = splitWords(seg, true);
+    const rhs = seg.replace(PS_ASSIGN, "");
+    if (rhs !== seg && /^["']/.test(rhs)) continue;
+    const words = splitWords(rhs, true);
     const i = words[0] === "." ? 1 : 0; // 跳过点源调用（dot-sourcing）的 .
     if (i >= words.length) continue;
     const name = baseName(words[i]);
@@ -297,15 +319,12 @@ function baseName(word: string): string {
   return word.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "");
 }
 
-/**
- * `cmd` 里有命令把标准输入当脚本运行时为 true：不带 `-c` 的 shell（`sh`、`bash -s`、`sudo bash`），
- * 或不带 -c 的 su。这时标准输入要和命令一样过检查。
- */
+/** shell 或 su 从标准输入读脚本时，标准输入也要过命令检查。 */
 export function stdinIsScript(cmd: string): boolean {
   return segments(cmd).some((seg) => {
     const c = commandOf(splitWords(seg));
     if (!c) return false;
-    return (SHELLS.has(c.name) && !shellArgs(c.rest).dashC) || (c.name === "su" && suCommand(c.rest) === undefined);
+    return (SHELLS.has(c.name) && shellArgs(c.rest).stdin) || (c.name === "su" && suCommand(c.rest) === undefined);
   });
 }
 
@@ -314,15 +333,26 @@ function commandOf(words: string[]): { name: string; rest: string[] } | null {
   let i = 0;
   while (i < words.length) {
     const w = words[i];
-    const wrapper = WRAPPERS.get(w);
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) i++;
-    else if (wrapper) {
-      i = skipOptions(words, i + 1, wrapper);
-      if (w === "timeout") i++; // 跳过时长参数
-    } else break;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
+    const redirect = REDIRECT.exec(w);
+    if (redirect) { i += w === redirect[0] ? 2 : 1; continue; }
+    const name = baseName(w);
+    const wrapper = WRAPPERS.get(name);
+    if (!wrapper) return { name, rest: words.slice(i + 1) };
+    const first = i + 1;
+    i = skipOptions(words, first, wrapper);
+    if (name === "command" && words.slice(first, i).some((a) => /^-p*[vV]/.test(a))) return null;
+    if (name === "timeout" || name === "chroot") i++;
+    if (name === "coproc" && words[i + 1] === "{") i++;
+    if (name === "flock") {
+      // --fd 代替锁文件，此时 skipOptions 已经越过了 -c。
+      const byFd = words.slice(first, i).some((a) => /^--fd(?:=|$)/.test(a));
+      if (!byFd) i++;
+      const flag = byFd ? i - 1 : i;
+      if (words[flag] === "-c" || words[flag] === "--command") return { name: "sh", rest: ["-c", ...words.slice(flag + 1)] };
+    }
   }
-  if (i >= words.length) return null;
-  return { name: baseName(words[i]), rest: words.slice(i + 1) };
+  return null;
 }
 
 /**
@@ -331,10 +361,14 @@ function commandOf(words: string[]): { name: string; rest: string[] } | null {
  */
 function segments(cmd: string, ps = false): string[] {
   const esc = ps ? "`" : "\\";
-  const seps = ps ? ";|&\n{}()" : ";&|\n()`";
+  const seps = ps ? ";|&\n{}()" : ";&|\n()";
   const segs: string[] = [];
+  const stack: { close: string; cur: string; q: '"' | null; arithmetic?: boolean }[] = [];
+  const heredoc = /(?<!<)<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s<>&;|()"']+))/y;
+  const docs: { word: string; strip: boolean }[] = [];
   let cur = "";
   let q: "'" | '"' | null = null;
+  let wordStart = true;
   const push = () => {
     if (cur.trim()) segs.push(cur.trim());
     cur = "";
@@ -342,26 +376,67 @@ function segments(cmd: string, ps = false): string[] {
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
     if (c === esc && q !== "'") {
+      if (cmd[i + 1] === "\n") { i++; continue; }
+      if (cmd.startsWith("\r\n", i + 1)) { i += 2; continue; }
       cur += c + (cmd[i + 1] ?? "");
       i++;
+    } else if (!q && stack.at(-1)?.close === c) {
+      push();
+      ({ cur, q } = stack.pop()!);
+    } else if (q !== "'" && ((!ps && c === "`") || cmd.startsWith("$(", i))) {
+      // 内层单独检查，外层保留一个词，避免把替换两侧的文字拼成命令名。
+      stack.push({ close: c === "$" ? ")" : "`", cur: cur + (c === "$" ? "$()" : "``"), q });
+      if (c === "$") i++;
+      cur = "";
+      q = null;
     } else if (q) {
-      if (c === q) {
-        cur += c;
-        q = null;
-      } else if (q === '"' && (c === "`" || (c === "$" && cmd[i + 1] === "("))) {
-        // 双引号里的命令替换照样会执行，当成一条新命令。
-        push();
-        q = null;
-        if (c === "$") i++;
-      } else cur += c;
+      if (q === c) q = null;
+      cur += c;
     } else if (c === "'" || c === '"') {
       q = c;
       cur += c;
-    } else if (!ps && c === "$" && cmd[i + 1] === "(") {
+    } else if (c === "#" && wordStart) {
+      const end = cmd.indexOf("\n", i);
+      if (end < 0) break;
+      i = end - 1;
+    } else if (ps && cmd.startsWith("<#", i)) {
+      const end = cmd.indexOf("#>", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      cur += " ";
+      wordStart = true;
+      continue;
+    } else if (!ps && cmd.startsWith("<<", i) && !stack.at(-1)?.arithmetic) {
+      heredoc.lastIndex = i;
+      const m = heredoc.exec(cmd);
+      if (m) docs.push({ word: m[2] ?? m[3] ?? m[4], strip: !!m[1] });
+      cur += c;
+    } else if (c === "\n" && docs.length) {
       push();
-      i++;
-    } else if (seps.includes(c)) push();
-    else cur += c;
+      // 正文仍逐行检查，但正文中的引号不能跨行，也不能改变外层的状态。
+      for (const { word, strip } of docs) {
+        while (i < cmd.length) {
+          const start = i + 1;
+          i = cmd.indexOf("\n", start);
+          if (i < 0) i = cmd.length;
+          const line = cmd.slice(start, i).replace(/\r$/, "");
+          if ((strip ? line.replace(/^\t+/, "") : line) === word) break;
+          segs.push(...segments(line));
+        }
+      }
+      docs.length = 0;
+    } else if (!ps && ["&>", ">&", "<&", ">|"].includes(cmd.slice(i, i + 2))) {
+      cur += c + cmd[++i];
+    } else if (seps.includes(c)) {
+      // 保留赋值前缀，才能区分 $x = ("命令名") 和 $x = (命令)。
+      const grouped = ps && c === "(" && cur.trim().replace(PS_ASSIGN, "") === "";
+      if (!grouped) push();
+      if (c === "(" && stack.length) {
+        const arithmetic = stack.at(-1)?.arithmetic || cmd.startsWith("$((", i - 2);
+        stack.push({ close: ")", cur: "", q, arithmetic });
+      }
+    } else cur += c;
+    wordStart = !cur || /\s/.test(c);
   }
   push();
   return segs;
@@ -376,7 +451,7 @@ function splitWords(seg: string, ps = false): string[] {
   let has = false;
   for (let i = 0; i < seg.length; i++) {
     const c = seg[i];
-    if (c === esc && (!q || (ps && q === '"'))) {
+    if (c === esc && (!q || (q === '"' && (ps || /["$`\\]/.test(seg[i + 1]))))) {
       cur += seg[i + 1] ?? "";
       i++;
       has = true;
