@@ -79,7 +79,7 @@ async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>, o
   }
   if (a.stdin !== undefined && a.cmds) return text("stdin 只能配 cmd，不能配 cmds。", true);
   if (a.conn && hosts.length > 1) return text("conn 只能配一台主机。", true);
-  if (a.container?.startsWith("-")) return text("container 要写容器名或 ID。", true);
+  if (a.container !== undefined && (!a.container.trim() || a.container.startsWith("-"))) return text("container 要写容器名或 ID。", true);
   const runs: Run[] = hosts.flatMap((host) => {
     const shell = a.shell ?? shells.get(host) ?? "posix";
     return entries.map(([label, cmd]) => ({ host, label, cmd, shell }));
@@ -88,28 +88,36 @@ async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>, o
   if (a.container && runs.some((r) => r.shell !== "posix")) return text("container 只支持 shell posix。", true);
   const badSudo = runs.map((r) => sudoRefusal({ sudo: a.sudo, pswd: a.pswd, posix: r.shell === "posix" })).find(Boolean);
   if (badSudo) return text(badSudo, true);
+  const name = (r: Run) => (hosts.length > 1 && a.cmds ? `${r.host}/${r.label}` : hosts.length > 1 ? r.host : r.label);
   const rebootTool = on("reboot") && !a.container;
   for (const r of runs) {
-    pickSudoPassword(r.host, { sudo: a.sudo, pswd: a.pswd, posix: r.shell === "posix", conn: a.conn });
     const ps = r.shell !== "posix";
     const refusal =
       checkCommand(r.cmd, undefined, ps, rebootTool) ??
       (a.stdin !== undefined && !ps && stdinIsScript(r.cmd) ? checkCommand(a.stdin, undefined, ps, rebootTool) : null);
-    if (refusal) return text(refusal, true);
+    if (refusal) return text(runs.length > 1 ? `${name(r)}：${refusal}` : refusal, true);
   }
   const lines = runs.map((r) => remote(r, a.container));
   const timeoutS = clampTimeout(a.timeout);
   const onTick = progressReporter(extra, timeoutS);
+  const access = { sudo: a.sudo, pswd: a.pswd, conn: a.conn };
+  const verify = hosts.filter((host) => {
+    const { pswd } = pickSudoPassword(host, access);
+    return entries.length > 1 && (pswd !== undefined || a.conn?.password !== undefined);
+  });
+  // 同一台主机的各段共享一次验证，免得并发试错锁住账号。
+  const checks = new Map(verify.map((host) => [host, runRaw(host, "true", { ...access, timeoutS: 30, signal: extra.signal })]));
   const results = await Promise.all(
     runs.map(async (r, i) => {
+      const check = await checks.get(r.host);
+      if (check && check.code !== 0) return check;
       const res = await runRaw(r.host, lines[i], {
-        timeoutS, stdin: a.stdin, extra, onTick, posix: r.shell === "posix", sudo: a.sudo, pswd: a.pswd, conn: a.conn,
+        ...access, timeoutS, stdin: a.stdin, extra, onTick, posix: r.shell === "posix",
       });
       return r.shell === "posix" ? res : { ...res, stderr: decodeClixml(res.stderr) };
     }),
   );
-  if (runs.length === 1) return formatResult(results[0], a.max_chars, a.redact);
-  const name = (r: Run) => (hosts.length > 1 && a.cmds ? `${r.host}/${r.label}` : hosts.length > 1 ? r.host : r.label);
+  if (runs.length === 1 && !a.cmds) return formatResult(results[0], a.max_chars, a.redact);
   return formatSections(runs.map((r, i) => ({ label: name(r), result: results[i] })), a.max_chars, a.redact);
 }
 
