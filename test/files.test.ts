@@ -1,9 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { applyEdits, registerFiles, writeScript } from "../src/tools/files.js";
+import { applyEdits, BACKUP_FN, registerFiles, writeScript } from "../src/tools/files.js";
+import { runRaw } from "../src/tools/common.js";
+
+vi.mock(import("../src/tools/common.js"), async (original) => ({ ...await original(), runRaw: vi.fn() }));
 
 describe("applyEdits", () => {
   const conf = "listen 443;\nserver_name a;\nlisten 443;\n";
@@ -50,6 +53,85 @@ describe("覆盖写入", () => {
   });
 });
 
+describe("写入前检查", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-verify-"));
+  const local = (script: string, input = "新") => spawnSync("/bin/sh", ["-c", script], {
+    encoding: "utf8", input, env: { ...process.env, HOME: dir }, timeout: 2000,
+  });
+  const registerTool = vi.fn();
+  registerFiles({ registerTool } as never, () => true);
+  const call = registerTool.mock.calls[0][2];
+
+  it("解析链接后拒绝目录和非普通文件，不做备份", () => {
+    const link = join(dir, "link"), fifo = join(dir, "fifo");
+    symlinkSync(dir, link);
+    expect(local(`mkfifo '${fifo}'`).status).toBe(0);
+    expect(local(writeScript(link, "overwrite", true)).stderr).toContain("是目录，不能当文件写。");
+    expect(local(writeScript(fifo, "overwrite", true)).stderr).toContain(`${fifo} 不是普通文件。`);
+    expect(existsSync(join(dir, "ops-backups"))).toBe(false);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("edits 没有读取权限时不报超过 1 MB", async () => {
+    const path = join(dir, "private");
+    writeFileSync(path, "old", { mode: 0 });
+    vi.mocked(runRaw).mockImplementationOnce(async (_, script) => {
+      const { status, stdout, stderr } = local(script);
+      return { code: status, stdout, stderr, timedOut: false, timeoutS: 60 };
+    });
+    const r = await call({ path, mode: "overwrite", edits: [{ old: "old", new: "new" }] }, {});
+    expect(r.content[0].text).toContain(`没有读取 ${path} 的权限，请带 sudo: true 重试。`);
+  });
+
+  it.each(["append", "overwrite"])("%s 按 UTF-8 字节核对上传，少收一个字就不写入", async (mode) => {
+    const path = join(dir, mode);
+    writeFileSync(path, "old");
+    const ok = { code: 0, timedOut: false, stdout: "", stderr: "", timeoutS: 60 };
+    if (mode === "overwrite") vi.mocked(runRaw).mockResolvedValueOnce({ ...ok, stdout: Buffer.from("old").toString("base64") });
+    vi.mocked(runRaw).mockImplementationOnce(async (_, script, options) => {
+      if (mode === "overwrite") expect(options!.timeoutS).toBeGreaterThanOrEqual(610);
+      const { status, stderr } = local(script);
+      return { ...ok, code: status, stderr };
+    });
+    const data = mode === "append" ? { content: "新文" } : { edits: [{ old: "old", new: "新文" }], after: "true" };
+    const r = await call({ path, mode, ...data }, {});
+    expect(r.content[0].text).toContain(`内容没有传完（应有 6 字节，收到 3 字节），${path} 没有改动，请重试。`);
+    expect(readFileSync(path, "utf8")).toBe("old");
+  });
+
+  it("临时文件属主不一致时不替换、不备份", () => {
+    const p = join(dir, "owner");
+    writeFileSync(p, "old");
+    const r = local(`stat() { case "$3" in *.mcp-write.*) echo 123:456;; *) command stat "$@";; esac; }
+${writeScript(p, "overwrite", true)}`);
+    expect(r.stderr).toContain(`没有权限保留 ${p} 的属主和属组`);
+    expect(readFileSync(p, "utf8")).toBe("old");
+    expect(existsSync(join(dir, "ops-backups"))).toBe(false);
+  });
+
+  it("带 after 的 create 不覆盖提交时出现的文件，不能建硬链接时仍可新建", () => {
+    const p = join(dir, "race");
+    const script = writeScript(p, "create", true, { after: "true" });
+    expect(local(`ln() { echo other > "$2"; command ln "$@"; }\n${script}`).stderr).toContain(`${p} 已经存在`);
+    expect(readFileSync(p, "utf8")).toBe("other\n");
+    expect(local(`ln() { return 1; }\n${writeScript(p + "2", "create", true)}`).status).toBe(0);
+  });
+
+  it("上传中途断线时不替换，也不留下临时文件", () => {
+    const p = join(dir, "cut", "a");
+    mkdirSync(join(dir, "cut"));
+    writeFileSync(p, "old");
+    // true 先退出，脚本写报错时管道已经关了，和断线一样。
+    spawnSync("/bin/sh", ["-c", '{ sleep 0.2; printf half; } | sh -c "$1" 2>&1 | true', "sh", writeScript(p, "overwrite", false, { bytes: 9 })]);
+    expect(readFileSync(p, "utf8")).toBe("old");
+    expect(readdirSync(join(dir, "cut"))).toEqual(["a"]);
+  });
+
+  it("备份的校验文件名已被占用时换名", () => {
+    const r = local(`${BACKUP_FN}\ncd "$HOME"; echo old > a; bk a auto a.sha256; bk a auto a`);
+    expect(r.stdout.split("\n")[2]).toMatch(/^backup: .*\/a\.\d{6}-1$/);
+  });
+});
+
 describe("create", () => {
   it("只新建文件，重复写入不备份也不覆盖", () => {
     const dir = mkdtempSync(join(tmpdir(), "mcp-create-"));
@@ -68,13 +150,26 @@ describe("create", () => {
 
 describe("after", () => {
   const dir = mkdtempSync(join(tmpdir(), "mcp-after-"));
-  const write = (p: string, command: string, backup = false) => spawnSync("/bin/sh", ["-c", writeScript(p, "overwrite", backup, undefined, command)], {
+  const write = (p: string, command: string, backup = false) => spawnSync("/bin/sh", ["-c", writeScript(p, "overwrite", backup, { after: command })], {
     encoding: "utf8", input: "new", env: { ...process.env, HOME: dir },
   });
   it("返回命令输出", () => {
     const p = join(dir, "success");
     expect(write(p, `cat '${p}'`).stdout).toContain("new");
   });
+  it.skipIf(!/(GNU|uutils) coreutils/.test(spawnSync("timeout", ["--version"], { encoding: "utf8" }).stdout))(
+    "after 到点只恢复一次，命令自己返回 124 则照常重跑", () => {
+      const p = join(dir, "timeout");
+      writeFileSync(p, "old");
+      const after = `echo run >> '${p}.runs'; sleep 1`;
+      const r = spawnSync("/bin/sh", ["-c", writeScript(p, "overwrite", false, { after, afterS: 0.1 })], { encoding: "utf8", input: "new" });
+      expect(r.status).toBe(124);
+      expect(r.stderr).toContain("after 跑了 0.1 秒还没结束");
+      expect(readFileSync(p, "utf8")).toBe("old");
+      expect(readFileSync(`${p}.runs`, "utf8")).toBe("run\n");
+      expect(write(p, "exit 124").stderr).toContain("重跑一次的退出码是 124");
+    },
+  );
   it.each([true, false])("失败时放回文件再跑一次，backup=%s", (backup) => {
     const p = join(dir, String(backup));
     writeFileSync(p, "old");
