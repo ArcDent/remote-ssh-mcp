@@ -12,7 +12,7 @@ import { assertHost } from "../hosts.js";
 import { createLineRedactor, formatResult, redactLine, text } from "../output.js";
 import { hostShells } from "../shell.js";
 import {
-  KILL_GRACE_S, probeHost, remoteTimeoutWrap, runSsh, sh, shQuote, type SshResult, STDERR_TRUNCATED, sudoWrap,
+  hitRemoteTimeout, KILL_GRACE_S, probeHost, remoteTimeoutWrap, runSsh, sh, shQuote, type SshResult, STDERR_TRUNCATED, sudoWrap,
 } from "../ssh.js";
 import { handleSudoMarkers, hostArg, pickSudoPassword, sudoRefusal, type ToolFilter } from "./common.js";
 
@@ -130,56 +130,30 @@ export function registerMonitor(server: McpServer, on: ToolFilter, timers: Timer
       const denied = checkCommand(cmd, undefined, false, on("reboot"));
       if (denied) return text(denied, true);
       const epoch = shutdownEpoch;
-      const combined = anySignal(extra?.signal ? [extra.signal, shutdown.signal] : [shutdown.signal]);
-      const opening = combined.signal;
-      try {
-        if (opening.aborted) return cancelled();
-        const probe = await probeHost(host, undefined, opening);
-        if (opening.aborted || epoch !== shutdownEpoch) return cancelled();
-        if (probe.failure) return { ...formatResult(probe.failure), isError: true };
-        if (!probe.timeout) return text("这台主机没有 GNU timeout，断开后无法保证停掉远端监控进程。", true);
-        if (sessions.size >= 16) return text("同时最多开启 16 个远端 Monitor 会话。", true);
-        if ((hostCounts.get(host) ?? 0) >= 4) return text("同一台主机最多开启 4 个远端 Monitor 会话。", true);
+      const opening = AbortSignal.any([extra.signal, shutdown.signal]);
+      if (opening.aborted) return cancelled();
+      const probe = await probeHost(host, undefined, opening);
+      if (opening.aborted || epoch !== shutdownEpoch) return cancelled();
+      if (probe.failure) return { ...formatResult(probe.failure), isError: true };
+      if (!probe.timeout) return text("这台主机没有 GNU timeout，断开后无法保证停掉远端监控进程。", true);
+      if (sessions.size >= 16) return text("同时最多开启 16 个远端 Monitor 会话。", true);
+      if ((hostCounts.get(host) ?? 0) >= 4) return text("同一台主机最多开启 4 个远端 Monitor 会话。", true);
 
-        return await listen(host, timers, opening, async (stdin, stdout, signal, onExit) => {
-          const { pswd, stored } = pickSudoPassword(host, options);
-          const timed = remoteTimeoutWrap(monitorCommand(cmd, probe.msys), timeout, probe.msys);
-          const line = sudo ? sudoWrap(timed, undefined, pswd) : { cmd: timed };
-          if (line.stdin) stdin.write(line.stdin);
-          const r = await runSsh(host, line.cmd, {
-            timeoutS: timeout, graceS: KILL_GRACE_S + 5, stdin, stdout, signal, onExit, maxStderrBytes: 64 * 1024,
-          });
-          if (sudo && r.code === 1) {
-            r.stderr = monitorSudoStderr(handleSudoMarkers(r.stderr, host, { sentPassword: pswd !== undefined, stored }));
-          }
-          return r;
+      return listen(host, timers, opening, async (stdin, stdout, signal, onExit) => {
+        const { pswd, stored } = pickSudoPassword(host, options);
+        const timed = remoteTimeoutWrap(monitorCommand(cmd, probe.msys), timeout, probe.msys);
+        const line = sudo ? sudoWrap(timed, undefined, pswd) : { cmd: timed };
+        if (line.stdin) stdin.write(line.stdin);
+        const r = await runSsh(host, line.cmd, {
+          timeoutS: timeout, graceS: KILL_GRACE_S + 5, stdin, stdout, signal, onExit, maxStderrBytes: 64 * 1024,
         });
-      } finally {
-        combined.dispose();
-      }
+        if (sudo && r.code === 1) {
+          r.stderr = monitorSudoStderr(handleSudoMarkers(r.stderr, host, { sentPassword: pswd !== undefined, stored }));
+        }
+        return r;
+      });
     },
   );
-}
-
-/** 兼容 Node 20.0–20.2（AbortSignal.any 自 20.3 起提供）。 */
-function anySignal(signals: AbortSignal[]): { signal: AbortSignal; dispose: () => void } {
-  if (signals.length === 1) return { signal: signals[0], dispose: () => {} };
-  if (typeof AbortSignal.any === "function") return { signal: AbortSignal.any(signals), dispose: () => {} };
-  const ctrl = new AbortController();
-  const abort = () => ctrl.abort();
-  for (const s of signals) {
-    if (s.aborted) {
-      ctrl.abort();
-      return { signal: ctrl.signal, dispose: () => {} };
-    }
-    s.addEventListener("abort", abort, { once: true });
-  }
-  return {
-    signal: ctrl.signal,
-    dispose: () => {
-      for (const s of signals) s.removeEventListener("abort", abort);
-    },
-  };
 }
 
 function monitorSudoStderr(stderr: string): string {
@@ -190,9 +164,7 @@ function monitorSudoStderr(stderr: string): string {
 
 function* report(r: SshResult) {
   const timeout = r.timeoutS;
-  const slackMs = Math.min(1000, timeout * 250);
-  const remoteTimeout = (r.code === 124 || r.code === 137) && (r.durationMs ?? 0) >= timeout * 1000 - slackMs;
-  if (r.timedOut || r.remoteTimedOut || remoteTimeout) {
+  if (r.timedOut || r.remoteTimedOut || hitRemoteTimeout(r, timeout)) {
     yield `[monitor timeout=${timeout}s ${r.timedOut ? "本机断开 ssh" : "主机已停止命令"}]`;
   } else if (r.code !== 0) {
     yield `[monitor exit=${r.code}]`;
