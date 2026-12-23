@@ -49,7 +49,7 @@ it("pipe 两端预检透传取消信号，去处取消时不启动传输", async
   const result = await registerTool.mock.calls[0][2]({
     from: { host: "src", cmd: "cat" }, to: { host: "dst", cmd: "cat", conn: { port: 2222 } },
   }, { signal });
-  expect(probeHost).toHaveBeenNthCalledWith(1, "src", undefined, signal);
+  expect(probeHost).toHaveBeenNthCalledWith(1, "src", { args: [], password: undefined }, signal);
   expect(probeHost).toHaveBeenNthCalledWith(2, "dst", { args: ["-p", "2222"], password: undefined }, signal);
   expect(result.isError).toBe(true);
   expect(result.content[0].text).toContain("取消");

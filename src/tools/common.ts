@@ -7,8 +7,8 @@ import { z } from "zod";
 import { assertHost } from "../hosts.js";
 import { DEFAULT_MAX_CHARS, formatResult } from "../output.js";
 import {
-  clampTimeout, type Conn, connArgs, KILL_GRACE_S, MAX_TIMEOUT_S, probeHost, remoteTimeoutWrap, runSsh, shQuote,
-  SUDO_BAD_PW, SUDO_NEED_PW, sudoWrap, type SshResult,
+  clampTimeout, type Conn, connArgs, hitRemoteTimeout, KILL_GRACE_S, MAX_TIMEOUT_S, probeHost, remoteTimeoutWrap, runSsh, shQuote,
+  SUDO_BAD_PW, SUDO_NEED_PW, SUDO_SOME_NOPASSWD, sudoWrap, type SshResult,
 } from "../ssh.js";
 
 // 这里不写字段说明：别名列表只在 exec 的说明里写一次。工具定义每轮都要发给模型，
@@ -134,7 +134,7 @@ export function pickSudoPassword(
   return {};
 }
 
-const sudoMarkerLine = new RegExp(`(^|\\n)(${SUDO_BAD_PW}|${SUDO_NEED_PW})(\\r?\\n)?$`);
+const sudoMarkerLine = new RegExp(`(^|\\n)(${SUDO_BAD_PW}|${SUDO_NEED_PW}|${SUDO_SOME_NOPASSWD})(\\r?\\n)?$`);
 
 /** 只翻译末行与本次送密方式相符的标记；密码来自文件且被拒时，停用读取时的版本。 */
 export function handleSudoMarkers(
@@ -150,6 +150,7 @@ export function handleSudoMarkers(
       }
     } else {
       if (o.sentPassword) return line;
+      if (marker === SUDO_SOME_NOPASSWD) start += "这个账号只有个别命令免密，用 sudo -n -l 能看到是哪些。只跑这些命令时不要带 sudo: true，直接在命令里写 sudo -n <命令>。";
       if (!sudoFileUsable(host, o.conn)) return `${start}这台主机的 sudo 要密码，这次调用用不了服务里存的密码文件（带了 conn.user 或 conn.port，或者别名不能当文件名）。不要转给用户手动执行：向用户要到密码后带 pswd 重试。${eol}`;
       const dir = process.env.SSH_MCP_SUDO_PW_DIR;
       const file = dir && join(dir, host);
@@ -199,10 +200,7 @@ export async function runRaw(host: string, remoteCmd: string, o: RunOptions = {}
     conn,
   });
   if (o.sudo && r.code === 1) r.stderr = handleSudoMarkers(r.stderr, host, { sentPassword: pswd !== undefined, stored, conn: o.conn });
-  // timeout(1) 发 TERM 后退出码是 124，发 KILL 后是 137；命令自己提前以这两个码退出不算超时。
-  if (wrap && (r.code === 124 || r.code === 137) && (r.durationMs ?? 0) >= (timeoutS - 1) * 1000) {
-    r.remoteTimedOut = true;
-  }
+  if (wrap && hitRemoteTimeout(r, timeoutS)) r.remoteTimedOut = true;
   return r;
 }
 
@@ -217,7 +215,7 @@ function prepend(head: string | undefined, src: Readable): Readable {
 }
 
 /**
- * 命令运行期间发 MCP 进度通知，让有空闲超时的客户端（Cursor 是 120 秒）继续等。几次运行可以共用
+ * 排队和运行期间发 MCP 进度通知，让有空闲超时的客户端（Cursor 是 120 秒）继续等。几次运行可以共用
  * 一个回调，只发比上次大的值。
  */
 export function progressReporter(extra: ToolExtra | undefined, timeoutS: number) {
@@ -230,7 +228,7 @@ export function progressReporter(extra: ToolExtra | undefined, timeoutS: number)
     extra
       .sendNotification({
         method: "notifications/progress",
-        params: { progressToken, progress: elapsedS, total: timeoutS, message: `已运行 ${elapsedS}s，上限 ${timeoutS}s` },
+        params: { progressToken, progress: elapsedS, message: `已等待 ${elapsedS}s，每段上限 ${timeoutS}s` },
       })
       .catch(() => {});
   };

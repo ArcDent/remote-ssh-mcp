@@ -446,6 +446,25 @@ it("同主机的第九个 ssh 在排队时取消，释放名额后也不启动",
   expect(spawn).toHaveBeenCalledTimes(8);
 });
 
+it("普通输出和错误分别保留首尾，断行或断词里的密钥不外露", async () => {
+  const result = runSsh("box", "true");
+  await vi.waitFor(() => expect(spawn).toHaveReturned());
+  const child = spawn.mock.results[0].value;
+  const size = 8 * 1024 * 1024;
+  child.stdout.write("首\npassword=");
+  child.stderr.write("a token=");
+  for (let i = 0; i < 17; i++) child.stdout.write(Buffer.alloc(size / 8, 97));
+  child.stderr.write(Buffer.alloc(size + 1, 98));
+  child.stdout.write("\n尾");
+  child.stderr.write("\tb");
+  child.finish(0);
+  const r = await result;
+  const stdout = 17 * size / 8 + 10, stderr = size + 8;
+  expect(r.omitted).toEqual({ stdout, stderr });
+  expect(r.stdout).toBe(`首\n...[输出过大，中间省略 ${stdout} 字节]...\n尾`);
+  expect(r.stderr).toBe(`a \n...[输出过大，中间省略 ${stderr} 字节]...\nb`);
+});
+
 it("标准错误按字节收集到上限并标记截断，未指定上限时原样保留", async () => {
   for (const maxStderrBytes of [5, undefined]) {
     const result = runSsh("box", "true", { maxStderrBytes });
@@ -475,27 +494,4 @@ it("sudo 缺少预存密码时不提示给 Monitor 传 pswd", async () => {
   expect(output).toContain("SSH_MCP_SUDO_PW_DIR");
   expect(output).toContain("Monitor 不支持直接传 pswd");
   expect(output).not.toContain("带 pswd 重试");
-});
-
-it("AbortSignal.any 不可用时仍能正常合并取消信号（兼容 Node 20.0–20.2）", async () => {
-  const original = AbortSignal.any;
-  Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true, writable: true });
-  try {
-    const call = await setup();
-    const controller = new AbortController();
-    let aborted = false;
-    vi.mocked(probeHost).mockImplementationOnce((_host, _conn, signal) => new Promise((resolve) => {
-      signal?.addEventListener("abort", () => {
-        aborted = true;
-        resolve({ os: "", timeout: false, msys: false });
-      }, { once: true });
-    }));
-    const pending = call({}, controller.signal).catch((e: unknown) => e);
-    await vi.waitFor(() => expect(probeHost).toHaveBeenCalledTimes(1));
-    controller.abort();
-    await pending;
-    expect(aborted).toBe(true);
-  } finally {
-    Object.defineProperty(AbortSignal, "any", { value: original, configurable: true, writable: true });
-  }
 });

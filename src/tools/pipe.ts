@@ -60,8 +60,11 @@ async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise
   }
   // 两端都先连上再开始传：来源连不上时，去处会收到空的输入，`cat > 文件` 这类命令就把文件清空了。
   for (const e of ends) {
-    const probe = await probeHost(e.host, e.conn && connArgs(e.host, e.conn), extra.signal);
-    if (probe.failure) return formatResult(probe.failure, a.max_chars, a.redact);
+    const probe = await probeHost(e.host, connArgs(e.host, e.conn ?? {}), extra.signal);
+    if (probe.failure) {
+      const r = formatResult(probe.failure, a.max_chars, a.redact);
+      return probe.failure.cancelled ? r : withHeader(`连不上 ${e.host}，没有开始传。`, r);
+    }
   }
 
   if (extra.signal?.aborted) return formatResult({

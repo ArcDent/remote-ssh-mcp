@@ -2,11 +2,24 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeF
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { probeHost, runSsh, SUDO_BAD_PW, SUDO_NEED_PW } from "../src/ssh.js";
-import { handleSudoMarkers, pickSudoPassword, runRaw, storedSudoPassword, type ToolExtra } from "../src/tools/common.js";
+import { probeHost, runSsh, SUDO_BAD_PW, SUDO_NEED_PW, SUDO_SOME_NOPASSWD } from "../src/ssh.js";
+import { handleSudoMarkers, pickSudoPassword, progressReporter, runRaw, storedSudoPassword, type ToolExtra } from "../src/tools/common.js";
 
 vi.mock("../src/hosts.js", () => ({ assertHost: vi.fn() }));
 vi.mock(import("../src/ssh.js"), async (original) => ({ ...await original(), probeHost: vi.fn(), runSsh: vi.fn() }));
+
+it("等待时间可以超过单段时限，进度不设总数", () => {
+  const sendNotification = vi.fn().mockResolvedValue(undefined);
+  const tick = progressReporter({ _meta: { progressToken: 1 }, sendNotification } as unknown as ToolExtra, 5);
+  tick!(10);
+  expect(sendNotification.mock.calls[0][0].params).toEqual({ progressToken: 1, progress: 10, message: "已等待 10s，每段上限 5s" });
+});
+
+it.each([124, 137])("一秒时限内立即返回 %i 不算主机超时", async (code) => {
+  vi.mocked(probeHost).mockResolvedValueOnce({ os: "Linux", timeout: true, msys: false });
+  vi.mocked(runSsh).mockResolvedValueOnce({ code, durationMs: 100, timedOut: false, timeoutS: 1, stdout: "", stderr: "" });
+  expect((await runRaw("box", "true", { timeoutS: 1 })).remoteTimedOut).toBeUndefined();
+});
 
 describe("按主机取 sudo 密码", () => {
   const host = "test-box";
@@ -73,6 +86,11 @@ describe("按主机取 sudo 密码", () => {
     expect(handleSudoMarkers(`before\n${SUDO_BAD_PW}\n`, host, { sentPassword: true })).toBe("before\n");
     const other = `not ${SUDO_NEED_PW}\n${SUDO_BAD_PW} suffix`;
     expect(handleSudoMarkers(other, host, { sentPassword: true })).toBe(other);
+  });
+
+  it("部分免密时在原指引前说明如何单独运行这些命令", () => {
+    const translate = (marker: string) => handleSudoMarkers(marker, host, { sentPassword: false });
+    expect(translate(SUDO_SOME_NOPASSWD)).toBe("这个账号只有个别命令免密，用 sudo -n -l 能看到是哪些。只跑这些命令时不要带 sudo: true，直接在命令里写 sudo -n <命令>。" + translate(SUDO_NEED_PW));
   });
 
   it.each([

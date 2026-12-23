@@ -22,6 +22,16 @@ describe("findDangers", () => {
     "echo `halt`",
     "(sleep 1; reboot) &",
     "x=1\nreboot",
+    'echo "$(date)"; reboot', 'echo "`date`"; reboot', 'x="$(uptime)"\nreboot',
+    'echo "$(echo "$(date)")"; reboot', 'echo "$( (a; b) )"; reboot', 'echo "$((1+2))"; reboot',
+    'echo "$(echo "$(reboot)")"', String.raw`bash -c "echo \"$(date)\"; reboot"`,
+    "# it's\nreboot", "echo a#b; reboot", "sudo \\\nreboot", "reb\\\noot",
+    "cat <<EOF\nit's\nEOF\nreboot", "cat <<-'EOF'\nit's\n\treboot\n\tEOF",
+    'cat <<"END"\n"\nEND\nreboot',
+    "/usr/bin/sudo reboot", ">/dev/null reboot", "2> /tmp/x sudo reboot", "2>&1 reboot",
+    "nsenter -t 1 -m -u -i -n -p -- reboot", "systemd-run -p Nice=5 --unit job reboot",
+    "chroot --userspec root /mnt reboot", "flock -w 1 /tmp/lock reboot", "flock /tmp/lock -c 'date; reboot'",
+    "flock --fd=3 -c 'date; reboot'", "coproc reboot", "coproc job { reboot; }",
   ])("识别为电源类命令：%s", (cmd) => {
     expect(findDangers(cmd).map((d) => d.kind)).toContain("power");
   });
@@ -38,6 +48,10 @@ describe("findDangers", () => {
     "dpkg -i x.deb",
     "dpkg --configure -a",
     "apt-get update && apt-get upgrade -y",
+    ...["dnf", "yum"].flatMap((name) => [
+      "update", "upgrade-minimal", "update-minimal", "localinstall", "groupinstall", "groupupdate", "groupremove",
+      "distro-sync", "swap", "autoremove", "group install", "group upgrade", "group remove",
+    ].map((sub) => `${name} -y ${sub} x`)),
   ])("识别为装包类命令：%s", (cmd) => {
     expect(findDangers(cmd).map((d) => d.kind)).toContain("pkg");
   });
@@ -57,6 +71,12 @@ describe("findDangers", () => {
     "docker ps",
     "cat /etc/init.d/x-ui",
     "ls /var/cache/apt",
+    'echo "$(date) ; reboot later"', 'echo "$((1+2))"', 'echo "$( (a; b) ) ; reboot later"',
+    'echo "`date` ; reboot later"', "echo ok # note; reboot", "'reb\\\noot'",
+    'cat <<<EOF\necho "line\nreboot\n"', 'cat <<-EOF\nit\'s\n\tEOF\necho "line\nreboot\n"',
+    'echo "$((1<<2))"\necho "line\nreboot\n"',
+    "command -v reboot", "command -V reboot", "apt update", "apk update", "dnf check-update", "yum makecache",
+    "dnf group list",
   ])("普通命令放行：%s", (cmd) => {
     expect(findDangers(cmd)).toEqual([]);
   });
@@ -140,11 +160,17 @@ describe("checkCommand", () => {
 });
 
 describe("stdinIsScript", () => {
-  it.each(["sh", "sh -s", "bash -s -- a b", "sudo bash", "cd /tmp && sh"])("shell 从标准输入读脚本：%s", (cmd) => {
+  it.each([
+    "sh", "sh -s", "bash -s -- a b", "sudo bash", "cd /tmp && sh",
+    "bash -", "sh /dev/stdin", "bash -es arg", "bash > log 2>&1",
+  ])("shell 从标准输入读脚本：%s", (cmd) => {
     expect(stdinIsScript(cmd)).toBe(true);
   });
 
-  it.each(["python3 -", "sqlite3 -readonly x.db", "cat > /tmp/x", "sh -c 'cat'", "docker exec -i c sh -s"])(
+  it.each([
+    "python3 -", "sqlite3 -readonly x.db", "cat > /tmp/x", "sh -c 'cat'", "docker exec -i c sh -s",
+    "bash import.sh", "sudo bash -o pipefail -- import.sh -s",
+  ])(
     "标准输入只是数据：%s",
     (cmd) => {
       expect(stdinIsScript(cmd)).toBe(false);
@@ -159,6 +185,10 @@ describe("findPwshDangers", () => {
     ["Get-Service | ForEach-Object { Restart-Computer }", "power"],
     ["& C:\\Windows\\System32\\shutdown.exe /r /t 0", "power"],
     ['"$(Restart-Computer)"', "power"],
+    ['Write-Host "$(Get-Date)"; Restart-Computer', "power"],
+    ["# it's\nRestart-Computer", "power"], ["<# it's\n#> Restart-Computer", "power"],
+    ["Restart-`\nComputer", "power"],
+    ["$x = Restart-Computer", "power"], ["[string]$x=Install-Package x", "pkg"],
     ["wpeutil reboot", "power"],
     ["winget install foo", "pkg"],
     ["choco upgrade all -y", "pkg"],
@@ -176,6 +206,8 @@ describe("findPwshDangers", () => {
     "winget list",
     "msiexec /?",
     "Get-Content C:\\logs\\reboot.log -Tail 20",
+    "Write-Host ok # note; Restart-Computer", "<#\nRestart-Computer\n#> Get-Date",
+    '$x = "Restart-Computer"', "[string]$x = 'Stop-Computer' + $suffix", "$x = 1 + 2", '$x = ("Restart-Computer")',
   ])("放行 %s", (cmd) => {
     expect(findPwshDangers(cmd)).toEqual([]);
   });

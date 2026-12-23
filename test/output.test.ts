@@ -5,6 +5,10 @@ import { allocate, compactJson, createLineRedactor, formatResult, formatSections
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1}`).join("\n") + "\n";
 
 describe("truncate", () => {
+  it("首尾切点都不拆开代理对，省略数计入收回的两半", () => {
+    expect(truncate("a𠮷中𠮷b", 4)).toBe("a\n...[中间省略 5 字符]...\nb");
+  });
+
   it("短输出原样返回", () => {
     expect(truncate("abc\n", 10)).toBe("abc\n");
   });
@@ -22,6 +26,11 @@ describe("truncate", () => {
 });
 
 describe("compactJson", () => {
+  it("原样保留大整数、指数、重复键和字符串里的转义及空格", () => {
+    const s = String.raw`{ "n": 9007199254740993, "n": 1.00e+10, "s": "a\" b\\ c\u0020" }`;
+    expect(compactJson(s)).toBe(String.raw`{"n":9007199254740993,"n":1.00e+10,"s":"a\" b\\ c\u0020"}` + "\n");
+  });
+
   it("把 JSON 文档压成一行", () => {
     expect(compactJson('{"a": 1,  "b": [1, 2]}\n')).toBe('{"a":1,"b":[1,2]}\n');
     expect(compactJson('[\n  {"x": "y z"}\n]')).toBe('[{"x":"y z"}]\n');
@@ -39,6 +48,13 @@ describe("formatResult", () => {
     expect(r.isError).toBeUndefined();
     const e = formatResult({ code: 2, stdout: "", stderr: "boom\n", timedOut: false, timeoutS: 60 });
     expect(e.content[0]).toEqual({ type: "text", text: "exit=2\n[stderr]\nboom" });
+  });
+
+  it("输出没有收全时写明少了多少，max_chars 再小也看得到", () => {
+    const r = formatResult({
+      code: 0, stdout: "a\n".repeat(500), stderr: "", omitted: { stdout: 1234, stderr: 0 }, timedOut: false, timeoutS: 60,
+    }, 200);
+    expect(r.content[0]).toMatchObject({ text: expect.stringMatching(/标准输出 1234 字节，标准错误 0 字节\]$/) });
   });
 
   it("主机停止命令时报告超时，并带上已有的输出", () => {
@@ -159,6 +175,32 @@ describe("createLineRedactor", () => {
 });
 
 describe("redact", () => {
+  it.each([
+    [String.raw`{"password":"ab \"cd,ef;gh","ok":1}`, '{"password":"<redacted>","ok":1}'],
+    [String.raw`token='abc\' de;f'`, "token='<redacted>'"],
+    ['token="abcdef extra', 'token="<redacted> extra'],
+    ['token="123456 789"', 'token="<redacted>"'],
+    ["token=abcdef[gh]}]", "token=<redacted>}]"],
+    ["Authorization: bEaReR abcdefgh\nbasic configuration", "Authorization: bEaReR <redacted>\nbasic configuration"],
+    ["redis://:samplePW@host/0", "redis://:<redacted>@host/0"],
+    ['password: "Permission denied"', 'password: "<redacted>"'],
+    ["password=Permission denied", "password=<redacted> denied"],
+    ["password: Connection refused here", "password: <redacted> refused here"],
+  ])("按字段值边界打码：%s", (input, masked) => expect(redact(input)).toBe(masked));
+
+  it("不把数字、布尔值、空值后的 JSON 括号算进字段值", () => {
+    const s = '{"total_tokens":123456}\n[{"token":-1.23e+8},{"token":false},{"token":true},{"token":null}]';
+    expect(redact(s)).toBe(s);
+  });
+
+  it("保留冒号后直到行尾的系统报错", () => {
+    const s = [
+      "Permission denied", "Operation not permitted", "No such file or directory", "Is a directory", "Not a directory",
+      "File exists", "Input/output error", "Read-only file system", "Connection refused", "Connection timed out",
+    ].map((msg) => `(open /etc/passwd: ${msg})  `).join("\n");
+    expect(redact(s)).toBe(s);
+  });
+
   it.each(["\u3000", "\u00a0", "\u202f"])("字段和认证凭据接受同行 Unicode 空白 %j", (space) => {
     expect(redact(`password:${space}secret123`)).toBe(`password:${space}<redacted>`);
     expect(redact(`token${space}=abcdef1234`)).toBe(`token${space}=<redacted>`);
@@ -177,7 +219,7 @@ describe("redact", () => {
     },
   );
 
-  it.each([["0123456789abcdef", 32], ["token", 64], ["tag.", 64], ["://", 64]] as const)(
+  it.each([["0123456789abcdef", 32], ["token", 64], ["tag.", 64], ["://", 64], ["token=Bearer:", 64]] as const)(
     "重复 %s 到 %i KiB 时打码不反复扫描同一段", (pattern, size) => {
       const input = pattern.repeat(Math.ceil(size * 1024 / pattern.length)).slice(0, size * 1024);
       const start = performance.now();

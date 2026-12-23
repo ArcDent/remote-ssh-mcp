@@ -32,6 +32,7 @@ async function cancelChannel($: EngineInterface, socket: string, tokenFile: stri
 function writeError(message: string) {
   return message
     .replace(/请?向用户要到密码后带 pswd 重试|请传 pswd/g, '请在 SSH_MCP_SUDO_PW_DIR 配置密码文件，或开启 showFileWrite 后显式传入密码')
+    .replace(/请带 sudo: true 重试/g, '请改用 /ssh-sudo/ 开头的路径重试')
     .replace(/用 edits 改其中几处/g, '用 Edit 改其中几处')
     .replace(/(?<![\w/])edits\[\d+\]\.old\b/g, 'Edit 的 old_string')
     .replace(/(加|传) all: true/g, '$1 replace_all: true')

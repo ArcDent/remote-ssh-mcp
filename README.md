@@ -31,7 +31,7 @@
 
 ## 安装
 
-环境要求：Node.js 20 及以上，本机装有 OpenSSH 客户端且 `~/.ssh/config` 里的目标主机已配置免密登录。
+环境要求：Node.js 20.3 及以上，本机装有 OpenSSH 客户端且 `~/.ssh/config` 里的目标主机已配置免密登录。
 
 把下面配置加进 MCP 客户端，`npx` 会自动拉取最新版；需要固定版本可写成 `@arcdent/remote-ssh-mcp@0.6.0`：
 

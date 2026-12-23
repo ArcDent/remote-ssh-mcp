@@ -230,6 +230,8 @@ test('隐藏 file_write 只改调用提示，保留路径和 sudo 密码文件�
   let text = '/tmp/edits.json 已经存在，或用 edits 改其中几处。'
   fileWrite(on, () => ({ isError: true, result: '', text }))
   expect((await $.tool.call(edit)).deny).toBe('/tmp/edits.json 已经存在，或用 Edit 改其中几处。')
+  text = '没有读取 /etc/a 的权限，请带 sudo: true 重试。'
+  expect((await $.tool.call(edit)).deny).toBe('没有读取 /etc/a 的权限，请改用 /ssh-sudo/ 开头的路径重试。')
   text = '/tmp/file_write 请调用 file_write，加 all: true。'
   expect((await $.tool.call(edit)).deny).toBe('/tmp/file_write 请调用 Edit 或 Write，加 replace_all: true。')
   for (text of ['SSH_MCP_SUDO_PW_DIR 的 sudo 密码文件权限为 644，须为 600。', 'sudo 密码文件有多行，格式错误。', 'sudo 密码错误，已停用。']) {

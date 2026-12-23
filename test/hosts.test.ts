@@ -29,6 +29,13 @@ function fixture() {
 }
 
 describe("listHosts", () => {
+  it("Host 和 Include 忽略行尾注释，保留引号内和词中的井号", () => {
+    const { dir, config } = fixture();
+    writeFileSync(join(dir, "conf #1"), 'Host "inc#1" # 备注\n');
+    writeFileSync(config, `Include "${dir}/conf #1" # ${dir}/extra\nHost db#1 "web #2" # staging\nHost=#tag\n`);
+    expect(listHosts(config)).toEqual(["inc#1", "db#1", "web #2", "#tag"]);
+  });
+
   it("从 config 及其 Include 里收集写明的别名，跳过通配模式", () => {
     const { config } = fixture();
     expect(listHosts(config).sort()).toEqual(["db1", "db2", "extra-one", "inc-a", "inc-b", "web1"]);

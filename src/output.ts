@@ -15,19 +15,22 @@ export function truncate(s: string, max = DEFAULT_MAX_CHARS): string {
   if (lastNl > 0) head = head.slice(0, lastNl + 1);
   const firstNl = tail.indexOf("\n");
   if (firstNl >= 0 && firstNl < tail.length - 1) tail = tail.slice(firstNl + 1);
+  if (s.codePointAt(head.length - 1)! > 0xffff) head = head.slice(0, -1);
+  if (s.codePointAt(s.length - tail.length - 1)! > 0xffff) tail = tail.slice(1);
   const omitted = s.length - head.length - tail.length;
   return `${head}${head.endsWith("\n") ? "" : "\n"}...[中间省略 ${omitted} 字符]...\n${tail}`;
 }
 
-/** `s` 整体是一个 JSON 对象或数组时，重新序列化成一行。 */
+/** 只删字符串外的空白，重新序列化会丢掉重复键和大整数的精度。 */
 export function compactJson(s: string): string {
   const t = s.trim();
   if (!/^[[{]/.test(t)) return s;
   try {
-    return JSON.stringify(JSON.parse(t)) + "\n";
+    JSON.parse(t);
   } catch {
     return s;
   }
+  return t.replace(/"(?:[^"\\]|\\.)*"|\s+/g, (part) => part[0] === '"' ? part : "") + "\n";
 }
 
 /**
@@ -50,8 +53,11 @@ export const REDACTED = "<redacted>";
 /** 名字看得出是密钥的 `name: value` 或 `name=value`，JSON 写法也算。 */
 const SECRET_FIELD_NAME =
   /(?:pass(?:wd|word)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|management[_-]?key|authorization)/i;
-const SECRET_FIELD = /(?<![\w.-])[\w.-]+["']?[^\S\r\n\u2028\u2029]*[:=][^\S\r\n\u2028\u2029]*["']?/g;
-const SECRET_VALUE = /(?!(?:Bearer|Basic)\b)[^\s"',;]+/iy;
+const SECRET_FIELD = /(?<![\w.-])[\w.-]+["']?[^\S\r\n\u2028\u2029]*([:=])[^\S\r\n\u2028\u2029]*/g;
+const AUTH_VALUE = /["']?(?:Bearer|Basic)\b(?:[^\S\r\n\u2028\u2029]+([\w.~+/=-]{6,}))?/iy;
+// 引号没配对时，仍按无引号的值读到分隔符，不跨行找下一处引号。
+const SECRET_VALUE = /"((?:[^"\\\r\n\u2028\u2029]|\\.)*)"|'((?:[^'\\\r\n\u2028\u2029]|\\.)*)'|["']?([^\s"',;]+)/y;
+const SYSTEM_ERROR = /(?:Permission denied|Operation not permitted|No such file or directory|Is a directory|Not a directory|File exists|Input\/output error|Read-only file system|Connection refused|Connection timed out)(?:[^\S\r\n\u2028\u2029]|\))*$/my;
 /** 单凭格式就认得出的凭据。 */
 const SECRET_SHAPES = [
   /\b(Bearer|Basic)[^\S\r\n\u2028\u2029]+[\w.~+/=-]{6,}/g,
@@ -73,7 +79,7 @@ function redactUrlCredentials(s: string): string {
 
     let colon = sep + 3;
     while (colon < s.length && !/[/\s:@]/.test(s[colon])) colon++;
-    if (colon === sep + 3 || s[colon] !== ":") continue;
+    if (s[colon] !== ":") continue;
     let at = colon + 1;
     while (at < s.length && !/[@\s/]/.test(s[at])) at++;
     if (s[at] !== "@" || at - colon - 1 < 3) continue;
@@ -83,8 +89,25 @@ function redactUrlCredentials(s: string): string {
   return out + s.slice(start);
 }
 
+/** 只把末尾没有配对的右括号留给外层 JSON。 */
+function unquotedValue(value: string): string {
+  if (!/[}\]]$/.test(value)) return value;
+  const closing: string[] = [];
+  let end = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === "{" || c === "[") closing.push(c === "{" ? "}" : "]");
+    if (c === "}" || c === "]") {
+      if (closing.at(-1) !== c) continue;
+      closing.pop();
+    }
+    end = i + 1;
+  }
+  return value.slice(0, end);
+}
+
 /**
- * 把命令输出里的密钥值换成 REDACTED。像路径、变量引用或占位符的值，纯数字（如 token 计数），
+ * 把命令输出里的密钥值换成 REDACTED。像路径、变量引用或占位符的值，数字（如 token 计数），
  * 以及不到 6 个字符的值（如开关），都不打码。
  */
 export function redact(s: string): string {
@@ -93,13 +116,27 @@ export function redact(s: string): string {
   for (let field; (field = SECRET_FIELD.exec(s));) {
     if (!SECRET_FIELD_NAME.test(field[0])) continue;
     const offset = SECRET_FIELD.lastIndex;
+    // 小写的 basic、bearer 在正文里是普通单词，只有跟在字段名后面才当成凭据。
+    AUTH_VALUE.lastIndex = offset;
+    const auth = AUTH_VALUE.exec(s);
+    if (auth) {
+      if (auth[1]) {
+        out += s.slice(start, AUTH_VALUE.lastIndex - auth[1].length) + REDACTED;
+        start = AUTH_VALUE.lastIndex;
+      }
+      continue;
+    }
+    SYSTEM_ERROR.lastIndex = offset;
+    if (field[1] === ":" && SYSTEM_ERROR.test(s)) continue;
     SECRET_VALUE.lastIndex = offset;
-    const value = SECRET_VALUE.exec(s)?.[0];
-    if (!value) continue;
+    const match = SECRET_VALUE.exec(s);
+    if (!match) continue;
+    const value = match[1] ?? match[2] ?? unquotedValue(match[3]);
     SECRET_FIELD.lastIndex = SECRET_VALUE.lastIndex;
-    if (value.length < 6 || /^[/${<]/.test(value) || /^\d+$/.test(value)) continue;
-    out += s.slice(start, offset) + REDACTED;
-    start = SECRET_FIELD.lastIndex;
+    if (value.length < 6 || /^[/${<]/.test(value) || /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)$/.test(value)) continue;
+    const begin = offset + (/^["']/.test(match[0]) ? 1 : 0);
+    out += s.slice(start, begin) + REDACTED;
+    start = begin + value.length;
   }
   out += s.slice(start);
   out = out.replace(SECRET_SHAPES[0], (_m, scheme: string) => `${scheme} ${REDACTED}`);
@@ -198,6 +235,9 @@ function body(r: SshResult, stdout: string, stderr: string, outCap: number, errC
   const e = truncate(stderr, errCap);
   if (o) lines.push(o.replace(/\n$/, ""));
   if (e.trim()) lines.push("[stderr]", e.replace(/\n$/, ""));
+  if (r.omitted) {
+    lines.push(`[输出太大，中间有一段没有收下：标准输出 ${r.omitted.stdout} 字节，标准错误 ${r.omitted.stderr} 字节]`);
+  }
   return lines;
 }
 
