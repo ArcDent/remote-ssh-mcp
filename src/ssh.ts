@@ -8,12 +8,13 @@ import { StringDecoder } from "node:string_decoder";
 import { assertHost, DEFAULT_SSH_CONFIG, resolvedConfig } from "./hosts.js";
 
 const DEFAULT_TIMEOUT_S = 60;
+const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 export const STDERR_TRUNCATED = "...[stderr 已截断]";
 /** Cursor 对一次工具调用最多等 60 分钟，期间有进度通知也不例外。 */
 export const MAX_TIMEOUT_S = 3600;
 /** 远端 `timeout` 发出 TERM 后，再等多少秒发 KILL。 */
 export const KILL_GRACE_S = 5;
-/** 命令运行期间发进度的间隔；Cursor 120 秒收不到进度就会丢弃这次调用。 */
+/** 排队和运行期间发进度的间隔；Cursor 120 秒收不到进度就会丢弃这次调用。 */
 const PROGRESS_INTERVAL_MS = 10_000;
 
 /** 每次调用建立独立连接；协议心跳用于发现半开断链。 */
@@ -26,6 +27,7 @@ const SSH_OPTIONS = [
   "-o", "ConnectionAttempts=1",
   "-o", "BatchMode=yes",
   "-o", "ConnectTimeout=10",
+  "-o", "StdinNull=no",
   "-T",
 ];
 
@@ -133,6 +135,8 @@ export interface SshResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  /** 输出超过 MAX_CAPTURE_BYTES 时，中间没收下的字节数。 */
+  omitted?: { stdout: number; stderr: number };
   timedOut: boolean;
   timeoutS: number;
   /** 远端的 `timeout` 包装在 timeoutS 到点时停掉了命令。 */
@@ -210,21 +214,74 @@ const gates = new Map<string, Gate>();
  * ssh，不经过本机 shell 的引号处理。
  */
 export async function runSsh(host: string, remoteCmd: string, opts: SshOptions = {}): Promise<SshResult> {
+  const started = Date.now();
+  const ticker = opts.onTick && setInterval(
+    () => opts.onTick?.(Math.round((Date.now() - started) / 1000)), PROGRESS_INTERVAL_MS,
+  );
   let gate = gates.get(host);
   if (!gate) gates.set(host, (gate = new Gate(MAX_SESSIONS_PER_HOST)));
   const admitted = await gate.enter(opts.signal);
-  if (!admitted || opts.signal?.aborted) {
-    if (admitted) gate.leave();
-    if (opts.stdout && !opts.stdout.writableEnded) opts.stdout.end();
-    return {
-      code: null, stdout: "", stderr: "", timedOut: false, timeoutS: clampTimeout(opts.timeoutS), cancelled: true, durationMs: 0,
-    };
-  }
   try {
+    if (!admitted || opts.signal?.aborted) {
+      if (opts.stdout && !opts.stdout.writableEnded) opts.stdout.end();
+      return {
+        code: null, stdout: "", stderr: "", timedOut: false, timeoutS: clampTimeout(opts.timeoutS), cancelled: true, durationMs: 0,
+      };
+    }
     return await spawnSsh(host, remoteCmd, opts);
   } finally {
-    gate.leave();
+    clearInterval(ticker);
+    if (admitted) gate.leave();
   }
+}
+
+/** 普通输出保留首尾，Monitor 指定上限的标准错误只保留开头。 */
+function capture(stream: Readable, prefixLimit?: number) {
+  const limit = prefixLimit ?? MAX_CAPTURE_BYTES;
+  const half = MAX_CAPTURE_BYTES / 2;
+  let headEnd = half;
+  let buf = Buffer.alloc(0);
+  let total = 0;
+  stream.on("data", (chunk: Buffer) => {
+    const end = total + chunk.length;
+    if (buf.length < limit && end > buf.length) {
+      const next = Buffer.allocUnsafe(Math.min(limit, Math.max(end, buf.length * 2)));
+      buf.copy(next);
+      buf = next;
+    }
+    if (total < limit) chunk.copy(buf, total);
+    if (prefixLimit === undefined && end > limit) {
+      // 第一次覆盖之前，按原来的下一字节判断头部是否留下半个 UTF-8 字符。
+      if (total <= limit) {
+        while (headEnd && (buf[headEnd] & 0xc0) === 0x80) headEnd--;
+      }
+      // 后半段循环覆盖。单块超过半段时只需要复制最后半段。
+      const start = Math.max(limit, total, end - half);
+      const copied = chunk.copy(buf, half + start % half, start - total);
+      chunk.copy(buf, half, start - total + copied);
+    }
+    total = end;
+  });
+  return (extra = "") => {
+    if (total <= limit) return { text: buf.toString("utf8", 0, total) + extra, omitted: 0 };
+    if (prefixLimit !== undefined) {
+      return { text: new StringDecoder().write(buf) + extra + `\n${STDERR_TRUNCATED}`, omitted: 0 };
+    }
+    const pivot = half + total % half;
+    const head = buf.subarray(0, headEnd);
+    const tail = Buffer.concat([buf.subarray(pivot), buf.subarray(half, pivot)]);
+    // 优先丢掉断行，其次丢掉断词，否则半截密钥可能逃过打码。
+    const left = head.includes("\n") ? "\n" : /\s(?=\S*$)/.exec(head.toString())?.[0];
+    const right = tail.includes("\n") ? "\n" : /\s/.exec(tail.toString())?.[0];
+    const end = left ? head.lastIndexOf(left) + Buffer.byteLength(left) : head.length;
+    let start = right ? tail.indexOf(right) + Buffer.byteLength(right) : 0;
+    while ((tail[start] & 0xc0) === 0x80) start++;
+    const omitted = total - end - (tail.length - start);
+    const first = head.toString("utf8", 0, end);
+    const last = tail.toString("utf8", start);
+    const marker = `...[输出过大，中间省略 ${omitted} 字节]...`;
+    return { text: first + (first.endsWith("\n") ? "" : "\n") + marker + "\n" + last + extra, omitted };
+  };
 }
 
 function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<SshResult> {
@@ -245,10 +302,9 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
       stdio: ["pipe", "pipe", "pipe"],
       env: askpass && { ...process.env, SSH_ASKPASS: askpass.file, SSH_ASKPASS_REQUIRE: "force", [SSH_PW_ENV]: password },
     });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    const stderrLimit = opts.maxStderrBytes ?? Infinity;
-    let stderrBytes = 0;
+    const out = opts.stdout ? undefined : capture(child.stdout);
+    const err = capture(child.stderr, opts.maxStderrBytes);
+    if (opts.stdout) child.stdout.pipe(opts.stdout);
     let timedOut = false;
     let cancelled = false;
     let done = false;
@@ -256,18 +312,17 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
       if (done) return;
       done = true;
       clearTimeout(timer);
-      clearInterval(ticker);
       askpass?.remove();
       if (dir) rmSync(dir, { recursive: true, force: true });
       if (opts.stdout && !opts.stdout.writableEnded) opts.stdout.end();
       opts.signal?.removeEventListener("abort", onAbort);
-      const stderr = Buffer.concat(err);
-      const truncated = stderrBytes > stderrLimit;
-      const decoded = truncated ? new StringDecoder("utf8").write(stderr) : stderr.toString("utf8");
+      const stdout = out?.() ?? { text: "", omitted: 0 };
+      const stderr = err(extraErr);
       resolve({
         code,
-        stdout: Buffer.concat(out).toString("utf8"),
-        stderr: decoded + extraErr + (truncated ? `\n${STDERR_TRUNCATED}` : ""),
+        stdout: stdout.text,
+        stderr: stderr.text,
+        ...(stdout.omitted || stderr.omitted ? { omitted: { stdout: stdout.omitted, stderr: stderr.omitted } } : {}),
         timedOut,
         timeoutS,
         cancelled,
@@ -289,18 +344,6 @@ function spawnSsh(host: string, remoteCmd: string, opts: SshOptions): Promise<Ss
       timedOut = true;
       kill();
     }, (timeoutS + (opts.graceS ?? 0)) * 1000);
-    const ticker = setInterval(
-      () => opts.onTick?.(Math.round((Date.now() - started) / 1000)),
-      PROGRESS_INTERVAL_MS,
-    );
-
-    if (opts.stdout) child.stdout.pipe(opts.stdout);
-    else child.stdout.on("data", (d: Buffer) => out.push(d));
-    child.stderr.on("data", (d: Buffer) => {
-      const left = stderrLimit - stderrBytes;
-      if (left > 0) err.push(d.length <= left ? d : Buffer.from(d.subarray(0, left)));
-      stderrBytes += d.length;
-    });
     child.stdin.on("error", () => {});
     if (typeof opts.stdin === "object") opts.stdin.pipe(child.stdin);
     else child.stdin.end(opts.stdin ?? "");
@@ -335,23 +378,27 @@ export class Tap extends Transform {
  * 就结束了，不会在 ssh 被杀后继续运行。命令仍在登录 shell 里运行；外层包装交给 `sh` 执行，无论
  * 登录 shell 是什么都能解析。
  *
- * MSYS 主机上 $SHELL 是 Git 的原生启动器 `bin/bash.exe`：信号只能停掉启动器，停不掉它启动的
- * bash，命令会继续运行，所以这类主机改用 MSYS 自己的 bash。这类主机上 `sh` 还要留着当 timeout
- * 的父进程：发 KILL 时 timeout 会杀掉自己所在的进程组，连它自己一起；如果经过启动器，这个退出
- * 会被读成 0。
+ * MSYS 上信号穿不过 Git 启动器，直接用它自己的 bash。timeout 发 KILL 时会连自己一起杀掉，
+ * 留着 sh 当父进程才能传回 137，否则 ssh 会报 255，Git 启动器可能报 0。
  */
 export function remoteTimeoutWrap(remoteCmd: string, timeoutS: number, msys = false): string {
-  const script = msys
-    ? `timeout -k ${KILL_GRACE_S} "$0" /usr/bin/bash -c "$1"; exit $?`
-    : `exec timeout -k ${KILL_GRACE_S} "$0" "\${SHELL:-sh}" -c "$1"`;
+  const shell = msys ? "/usr/bin/bash" : '"${SHELL:-sh}"';
+  const script = `timeout -k ${KILL_GRACE_S} "$0" ${shell} -c "$1"; exit $?`;
   return `${sh(script)} ${timeoutS} ${shQuote(remoteCmd)}`;
+}
+
+/** timeout 发 TERM 后返回 124，发 KILL 后返回 137；命令自己提前返回这两个码不算超时。 */
+export function hitRemoteTimeout(r: SshResult, timeoutS: number): boolean {
+  const slackMs = Math.min(1000, timeoutS * 250);
+  return (r.code === 124 || r.code === 137) && (r.durationMs ?? 0) >= timeoutS * 1000 - slackMs;
 }
 
 /** 带 pswd 时 askpass 从这个环境变量取密码；sudo 运行的命令里会去掉它。 */
 const PW_ENV = "MCP_SUDO_PW";
 /** sudoWrap 在主机要密码而没给密码时输出的一行，本机据此换成中文指引。 */
 export const SUDO_NEED_PW = "sudo needs a password on this host: pass pswd";
-/** sudoWrap 在给的密码被 sudo 拒绝时输出的一行：askpass 被第二次调用就说明第一次给的密码错了。 */
+export const SUDO_SOME_NOPASSWD = "sudo allows only some commands without a password";
+/** sudoWrap 在给的密码被 sudo 拒绝时输出的一行。 */
 export const SUDO_BAD_PW = "sudo rejected the password";
 
 /**
@@ -360,14 +407,19 @@ export const SUDO_BAD_PW = "sudo rejected the password";
  *
  * 不带 pswd 时用 `sudo -n`，主机要密码就直接失败，并提示传 pswd。带 pswd 时，密码作为标准输入的第一行
  * 传过去，不出现在命令行里，远端 `ps` 看不到；包装脚本读走这一行，余下的标准输入原样留给命令。密码经
- * 临时的 askpass 程序交给 sudo；两段脚本都先关闭命令跟踪，以免泄露密码。askpass 只给一次密码，避免反复试错锁住账号。
+ * 临时的 askpass 程序交给 sudo；两段脚本都先关闭命令跟踪，以免泄露密码。只有验证通过后才允许再次取密码。
+ * 验证前先试免密：免密的账号同时在要密码的组里时，`sudo -v` 仍会要密码。
  */
 export function sudoWrap(remoteCmd: string, stdin?: string, pswd?: string): { cmd: string; stdin?: string } {
   const asRoot = `[ "$(id -u)" = 0 ] && exec "\${SHELL:-sh}" -c "$1"
 command -v sudo >/dev/null 2>&1 || { echo "sudo not found on this host" >&2; exit 127; }`;
   if (pswd === undefined) {
     const script = `${asRoot}
-e=$(sudo -n true 2>&1) || { printf '%s\\n' "$e" "${SUDO_NEED_PW}" >&2; exit 1; }
+e=$(sudo -n true 2>&1) || {
+  marker="${SUDO_NEED_PW}"
+  sudo -n -l 2>/dev/null | grep -q 'NOPASSWD:' && marker="${SUDO_SOME_NOPASSWD}"
+  printf '%s\\n' "$e" "$marker" >&2; exit 1
+}
 exec sudo -n -H -- "\${SHELL:-sh}" -c "$1"`;
     return { cmd: `${sh(script)} sh ${shQuote(remoteCmd)}`, stdin };
   }
@@ -385,6 +437,13 @@ set +x
 printf '%s\\n' "$${PW_ENV}"
 EOF
 chmod 700 "$a/askpass"
+sudo -n true 2>/dev/null || ${PW_ENV}=$p SUDO_ASKPASS=$a/askpass sudo -A -v >/dev/null || {
+  rc=$?
+  [ -e "$a/askpass.used" ] || exit "$rc"
+  : > "$a/askpass.denied"
+  exit 1
+}
+rm -f "$a/askpass.used"
 ${PW_ENV}=$p SUDO_ASKPASS=$a/askpass sudo -A -H -- env -u ${PW_ENV} "\${SHELL:-sh}" -c "$1"`;
   return { cmd: `${sh(script)} sh ${shQuote(remoteCmd)}`, stdin: `${pswd}\n${stdin ?? ""}` };
 }

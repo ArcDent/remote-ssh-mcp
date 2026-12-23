@@ -8,7 +8,7 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
   clampTimeout, connArgs, Gate, KILL_GRACE_S, MAX_TIMEOUT_S, parseProbe, probeHost, remoteTimeoutWrap, runSsh, sudoWrap,
-  SUDO_BAD_PW, Tap,
+  SUDO_BAD_PW, SUDO_SOME_NOPASSWD, Tap,
 } from "../src/ssh.js";
 
 // 给 probeHost、runSsh 用的 ssh 是假的；下面 shell 层面的测试仍用真的 spawnSync。假 ssh 依次输出 queue 里的
@@ -343,11 +343,33 @@ it("所有目标连接禁用复用，启用心跳，conn 的 BatchMode=no 优先
   await runSsh("cm-a", "true", { conn: connArgs("cm-a", { password: "pw" }) });
   for (const call of fakeSsh.calls) {
     for (const option of ["ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ServerAliveInterval=15",
-      "ServerAliveCountMax=3", "ConnectionAttempts=1", "BatchMode=yes", "ConnectTimeout=10"]) expect(call).toContain(option);
+      "ServerAliveCountMax=3", "ConnectionAttempts=1", "BatchMode=yes", "ConnectTimeout=10", "StdinNull=no"]) expect(call).toContain(option);
     expect(call).toContain("-T");
     expect(call).not.toContain("ControlMaster=auto");
   }
   expect(fakeSsh.calls[3].filter((a) => a.startsWith("BatchMode="))).toEqual(["BatchMode=no", "BatchMode=yes"]);
+});
+
+it("第九个连接排队时也发进度，超时和耗时只计实际运行时间", async () => {
+  vi.useFakeTimers();
+  fakeSsh.delay = 11_000;
+  try {
+    const onTick = vi.fn();
+    const running = Array.from({ length: 8 }, () => runSsh("queue", "true"));
+    const pending = runSsh("queue", "true", { onTick, timeoutS: 12 });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await Promise.all(running);
+    expect(onTick.mock.calls).toEqual([[10], [20]]);
+    expect(await pending).toMatchObject({ code: 0, durationMs: 11_005, timedOut: false });
+  } finally { fakeSsh.delay = 1; vi.useRealTimers(); }
+});
+
+it("没有空白的超长输出只在 UTF-8 字符边界截断", async () => {
+  fakeSsh.queue.push("字".repeat(2_796_203)); // 比 8 MiB 多一个字节。
+  const r = await runSsh("large", "true");
+  expect(r.omitted).toEqual({ stdout: 3, stderr: 0 });
+  expect(r.stdout).not.toContain("�");
+  expect(r.stdout).toContain("字\n...[输出过大，中间省略 3 字节]...\n字");
 });
 
 describe("runSsh 带密码", () => {
@@ -415,8 +437,8 @@ describe("remoteTimeoutWrap", () => {
     expect(login(remoteTimeoutWrap("cat", 5), "from stdin\n").stdout).toBe("from stdin\n");
   });
 
-  it("非 MSYS 主机上照旧用 $SHELL 运行命令", () => {
-    expect(remoteTimeoutWrap("uptime", 7)).toBe(`sh -c 'exec timeout -k 5 "$0" "\${SHELL:-sh}" -c "$1"' 7 'uptime'`);
+  it("非 MSYS 主机保留 sh 传回退出码，仍用 $SHELL 运行命令", () => {
+    expect(remoteTimeoutWrap("uptime", 7)).toBe(`sh -c 'timeout -k 5 "$0" "\${SHELL:-sh}" -c "$1"; exit $?' 7 'uptime'`);
   });
 
   it("MSYS 主机上用 MSYS 自己的 bash，先 TERM，5 秒后 KILL", () => {
@@ -438,10 +460,15 @@ describe("sudoWrap", () => {
   // 假 sudo：FAKE_SUDO_PW 为空表示免密；否则 -n 时直接失败，-A 时最多问 askpass 3 次，对上才运行命令。
   // 真 sudo 运行命令前会清掉环境变量，这个不清，好检查命令里看不到密码变量。
   const bin = mkdtempSync(join(tmpdir(), "ssh-mcp-sudo-"));
+  writeFileSync(join(bin, "id"), "#!/bin/sh\necho 1000\n", { mode: 0o755 });
   writeFileSync(
     join(bin, "sudo"),
     `#!/bin/sh
 A=; while :; do case "$1" in -n|-H) shift;; -A) A=1; shift;; --) shift; break;; *) break;; esac; done
+[ "$1:$FAKE_SUDO_PW" = -l:partial ] && { echo 'NOPASSWD: /bin/cat'; exit 0; }
+[ "$1:$FAKE_SUDO_PW" = -v:denied ] && { echo 'sudo: denied' >&2; exit 1; }
+[ "$1:$FAKE_SUDO_PW" = -v:never ] && exit 0
+[ "$FAKE_SUDO_PW" = mixed ] && [ "$1" != -v ] && FAKE_SUDO_PW=
 if [ -n "$FAKE_SUDO_PW" ]; then
   [ -n "$A" ] || { echo "sudo: a password is required" >&2; exit 1; }
   i=0; ok=
@@ -450,9 +477,11 @@ if [ -n "$FAKE_SUDO_PW" ]; then
     i=$((i+1))
     [ "$got" = "$FAKE_SUDO_PW" ] && { ok=1; break; }
     echo "Sorry, try again." >&2
+    [ "$FAKE_SUDO_PW" = once ] && break
   done
   [ -n "$ok" ] || { echo "sudo: $i incorrect password attempt" >&2; exit 1; }
 fi
+[ "$1" = -v ] && exit 0
 exec "$@"
 `,
   );
@@ -534,10 +563,27 @@ p=$(env SHELLOPTS=xtrace /bin/bash "$SUDO_ASKPASS") || exit 1
     expect(readdirSync(home)).toEqual([]);
   });
 
-  it("只有 askpass 被问第二次才报告拒绝，原退出码不变", () => {
-    const failed = login(sudoWrap("exit 3", undefined, "wrong"), "s3cret");
-    expect(failed.status).toBe(1);
-    expect(failed.stderr.split("\n")).toContain(SUDO_BAD_PW);
+  it("只免密个别命令时给专用标记", () => {
+    expect(login(sudoWrap("true"), "partial").stderr).toContain(SUDO_SOME_NOPASSWD);
+  });
+
+  it("命令免密但 sudo -v 要密码时，传错密码也照常运行", () => {
+    expect(login(sudoWrap("exit 3", undefined, "wrong"), "mixed").status).toBe(3);
+  });
+
+  it("验证未取密码就失败时只返回 sudo 原报错", () => {
+    const r = login(sudoWrap("true", undefined, "pw"), "denied");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toBe("sudo: denied\n");
+  });
+
+  it("只问一次或跳过验证也能标记密码错误，命令退出码不变", () => {
+    for (const policy of ["once", "never"]) {
+      const failed = login(sudoWrap("exit 3", undefined, "wrong"), policy);
+      expect(failed.status).toBe(1);
+      expect(failed.stderr.split("\n").filter((line) => line === SUDO_BAD_PW)).toHaveLength(1);
+      expect(failed.stderr.match(/Sorry/g)).toHaveLength(1);
+    }
     const ran = login(sudoWrap("exit 3", undefined, "s3cret"), "s3cret");
     expect(ran.status).toBe(3);
     expect(ran.stderr.split("\n")).not.toContain(SUDO_BAD_PW);
@@ -545,7 +591,7 @@ p=$(env SHELLOPTS=xtrace /bin/bash "$SUDO_ASKPASS") || exit 1
 
   it("timeout 包在 sudo 里面，退出码照样传回", () => {
     const w = sudoWrap(remoteTimeoutWrap(cmd, 7), "", "s3cret");
-    expect(w.cmd).toMatch(/sudo -A -H -- env -u MCP_SUDO_PW .* 'sh -c '\\''exec timeout -k 5/);
+    expect(w.cmd).toMatch(/sudo -A -H -- env -u MCP_SUDO_PW .* 'sh -c '\\''timeout -k 5/);
     const r = login(w, "s3cret");
     expect(r.stdout).toBe("a b|it's|5|\n");
     expect(r.status).toBe(3);
