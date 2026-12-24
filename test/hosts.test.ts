@@ -79,6 +79,12 @@ describe("planAliasPort", () => {
     expect(readFileSync(config, "utf8")).toBe(before);
   });
 
+  it("单引号包住的别名也能改", () => {
+    const { config } = fixture();
+    writeFileSync(config, "Host 'stage'\n Port 22\n");
+    expect(planAliasPort(["stage"], 2222, config).get(realpathSync(config))).toBe("Host 'stage'\n Port 2222\n");
+  });
+
   it.each(["ProxyJump", "ProxyCommand"])("同地址同端口也要区分 %s", (option) => {
     const { config } = fixture();
     writeFileSync(config, `Host a b\n ${option} gateway1\nHost c\n ${option} gateway2\nHost *\n HostName 10.0.0.1\n`);
