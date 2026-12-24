@@ -26,9 +26,20 @@ describe("truncate", () => {
 });
 
 describe("compactJson", () => {
-  it("原样保留大整数、指数、重复键和字符串里的转义及空格", () => {
+  it("原样保留大整数、指数和重复键，只重新编码字符串里的转义", () => {
     const s = String.raw`{ "n": 9007199254740993, "n": 1.00e+10, "s": "a\" b\\ c\u0020" }`;
-    expect(compactJson(s)).toBe(String.raw`{"n":9007199254740993,"n":1.00e+10,"s":"a\" b\\ c\u0020"}` + "\n");
+    expect(compactJson(s)).toBe(String.raw`{"n":9007199254740993,"n":1.00e+10,"s":"a\" b\\ c "}` + "\n");
+  });
+
+  it("一秒内压完 8 MiB 的 JSON", () => {
+    const row = String.raw` { "url": "https:\/\/example.invalid\/path", "n": 1.00e+2 },`;
+    const count = Math.floor((8 * 1024 * 1024 - 3) / row.length);
+    const input = `[${row.repeat(count)}0]`;
+    const start = performance.now();
+    const compact = compactJson(input);
+    expect(performance.now() - start).toBeLessThan(1000);
+    const expected = '{"url":"https://example.invalid/path","n":1.00e+2},';
+    expect(compact === `[${expected.repeat(count)}0]\n`).toBe(true);
   });
 
   it("把 JSON 文档压成一行", () => {
@@ -42,6 +53,12 @@ describe("compactJson", () => {
 });
 
 describe("formatResult", () => {
+  it("打码 JSON 转义的 URL 密码和字段名对应的密码，保留地址和普通字段", () => {
+    const stdout = String.raw`{"url":"https:\/\/user:sample123@example.invalid\/path","pass\u0077ord":"sample123","name":"sample123"}`;
+    const r = formatResult({ code: 0, stdout, stderr: "", timedOut: false, timeoutS: 60 });
+    expect(r.content[0].text).toBe('exit=0\n{"url":"https://user:<redacted>@example.invalid/path","password":"<redacted>","name":"sample123"}');
+  });
+
   it("显示退出码、标准输出，标准错误有内容时才显示", () => {
     const r = formatResult({ code: 0, stdout: "ok\n", stderr: "", timedOut: false, timeoutS: 60 });
     expect(r.content).toEqual([{ type: "text", text: "exit=0\nok" }]);
@@ -176,6 +193,9 @@ describe("createLineRedactor", () => {
 
 describe("redact", () => {
   it.each([
+    ['PASSWORD_CMD="/usr/bin/helper --token=sample123"', 'PASSWORD_CMD="/usr/bin/helper --token=<redacted>"'],
+    ['{"tokens":[1.00e+2,0],"secret":{"password":"sample123"}}', '{"tokens":[1.00e+2,0],"secret":{"password":"<redacted>"}}'],
+    ["token=[abcdef123 note=sample123", "token=<redacted> note=sample123"],
     [String.raw`{"password":"ab \"cd,ef;gh","ok":1}`, '{"password":"<redacted>","ok":1}'],
     [String.raw`token='abc\' de;f'`, "token='<redacted>'"],
     ['token="abcdef extra', 'token="<redacted> extra'],
@@ -187,6 +207,32 @@ describe("redact", () => {
     ["password=Permission denied", "password=<redacted> denied"],
     ["password: Connection refused here", "password: <redacted> refused here"],
   ])("按字段值边界打码：%s", (input, masked) => expect(redact(input)).toBe(masked));
+
+  it("只把独立的 pass 和完整密码字段当作密码，保留测试结果和普通单词", () => {
+    const fields = (value: string) => JSON.stringify({
+      pass: value, db_pass: value, PASS: value, passphrase: value, password: value, passwd: value,
+      passed: "3 of 4 tests", bypass: "sample123", passing: "sample123", passenger: "sample123",
+    });
+    expect(redact(fields("sample123"))).toBe(fields("<redacted>"));
+  });
+
+  it("名字前面带 by、com 的完整密码字段也打码", () => {
+    expect(redact('standbyPassword=sample123 {"comPasswd":"sample123"}')).toBe('standbyPassword=<redacted> {"comPasswd":"<redacted>"}');
+    expect(redact("compass=northwest bypass=enabled-now")).toBe("compass=northwest bypass=enabled-now");
+  });
+
+  it.each([1, 3])("JSON 里再套 JSON，引号前有 %i 个反斜杠时照样打码", (n) => {
+    const q = `${"\\".repeat(n)}"`;
+    const nested = (v: string) => `INFO {${q}password${q}:${q}${v}${q},${q}user${q}:${q}bob${q},${q}cmd${q}:${q}x --token=${v}${q}}`;
+    expect(redact(nested("sample123"))).toBe(nested("<redacted>"));
+    expect(redact(`${q}password${q}:${q}ab${"\\".repeat(2 * n + 1)}"cd${q}`)).toBe(`${q}password${q}:${q}<redacted>${q}`);
+    expect(redact(`${q}password${q}:${q}sample123`)).toBe(`${q}password${q}:${q}<redacted>`);
+  });
+
+  it("网址里的斜杠写成 \\/ 时也遮住密码", () => {
+    expect(redact(String.raw`{"url":"https:\/\/user:sample123@example.invalid\/path"} https:\/\/example.invalid\/a:b@c`))
+      .toBe(String.raw`{"url":"https:\/\/user:<redacted>@example.invalid\/path"} https:\/\/example.invalid\/a:b@c`);
+  });
 
   it("不把数字、布尔值、空值后的 JSON 括号算进字段值", () => {
     const s = '{"total_tokens":123456}\n[{"token":-1.23e+8},{"token":false},{"token":true},{"token":null}]';
