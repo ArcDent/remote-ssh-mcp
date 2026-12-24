@@ -4,6 +4,7 @@ import { readRemote } from './remote-read.ts'
 
 const FILE_WRITE = 'mcp__remote-ssh__file_write'
 const MONITOR_OPEN = 'mcp__remote-ssh__monitor_open'
+const busy = { deny: '同一文件正在写入，请等写入完成后重新用 Read 读全再改。' }
 const hide = () => ({ isOffered: false })
 
 function normalizePath(path: string) {
@@ -13,15 +14,25 @@ function normalizePath(path: string) {
 }
 
 const fileKey = (host: string, path: string) => `${host}\0${normalizePath(path)}`
+const readerKey = (key: string, agentId?: string) => `${key}\0${agentId ?? ''}`
 const readOnly = (path: string) => /\.(pdf|ipynb)$/i.test(normalizePath(path))
+/** 读全或写完的那一版；sha 为 null 表示远端没有 sha256sum。 */
+type Version = { sha: string | null }
 type WriteIntent = {
-  key: string, epoch: number, seq: number | undefined, content: string, sudo: boolean, create: boolean, callId?: string
+  key: string, epoch: number, content: string, sudo: boolean, create: boolean, callId?: string
+  agentId?: string, version?: Version
 }
 
 function matchesWrite(intent: WriteIntent, e: McpToolCallInput) {
   return e.after === undefined && e.pswd === undefined && !e.conn && e.edits === undefined
+    && e.agentId === intent.agentId && e.expect_sha === (intent.version?.sha ?? undefined)
     && e.content === intent.content && !!e.sudo === intent.sudo
     && (intent.create ? e.mode === 'create' : e.mode === undefined || e.mode === 'overwrite')
+}
+
+async function sha256(content: string) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content))
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
 }
 
 async function cancelChannel($: EngineInterface, socket: string, tokenFile: string) {
@@ -62,8 +73,10 @@ function patch(before: string, after: string) {
 export const register: Register = (on, options) => {
   const showFileWrite = options.showFileWrite === true
   const explain = (message: string) => showFileWrite ? message : writeError(message)
-  const known = new Set<string>(), fileSeq = new Map<string, number>()
-  const activeWrites = new Map<string, number>(), callEpochs = new Map<string, number>()
+  // 读过哪一版按代理分开，写入时按文件一次撤销所有代理的资格。
+  const known = new Map<string, Map<string | undefined, Version>>(), lastRead = new Map<string, number>()
+  const fileSeq = new Map<string, number>(), activeWrites = new Set<string>()
+  const callEpochs = new Map<string, number>()
   const pendingWrites = new Map<string, Set<WriteIntent>>()
   const writesById = new Map<string, WriteIntent>()
   const pendingMonitors = new Map<string, { command: string, askReason?: string }>()
@@ -80,11 +93,13 @@ export const register: Register = (on, options) => {
     if (!at) return next(e)
     if (readOnly(at.path)) return { deny: '远端 PDF 和 ipynb 目前只读，不能直接用 Edit 或 Write 覆盖。' }
     const key = fileKey(at.host, at.path)
-    const create = e.tool === 'Edit' ? e.old_string === '' : !known.has(key)
+    if (activeWrites.has(key)) return busy
+    const version = e.tool === 'Write' ? known.get(key)?.get(e.agentId) : undefined
+    const create = e.tool === 'Edit' ? e.old_string === '' : !version
     const change = e.tool === 'Write' ? { content: e.content } : create ? { content: e.new_string }
       : { edits: [{ old: e.old_string, new: e.new_string, ...(e.replace_all ? { all: true } : {}) }] }
     const intent: WriteIntent | undefined = change.content !== undefined
-      ? { key, epoch: sessionEpoch, seq: fileSeq.get(key), content: change.content, sudo: !!at.sudo, create } : undefined
+      ? { key, epoch: sessionEpoch, content: change.content, sudo: !!at.sudo, create, agentId: e.agentId, version } : undefined
     const queue = pendingWrites.get(key) ?? new Set<WriteIntent>()
     if (intent) {
       queue.add(intent)
@@ -93,7 +108,7 @@ export const register: Register = (on, options) => {
     let r: ToolCallResult
     try {
       r = await $.agent.call({
-        tool: FILE_WRITE, input: { ...at, ...change, ...(create ? { mode: 'create' } : {}) }, agentId: e.agentId,
+        tool: FILE_WRITE, input: { ...at, ...change, ...(create ? { mode: 'create' } : version?.sha ? { expect_sha: version.sha } : {}) }, agentId: e.agentId,
       }, { signal: next.signal })
     } finally {
       if (intent) {
@@ -124,23 +139,28 @@ export const register: Register = (on, options) => {
     const at = remote(e.file_path)
     if (!at) return next(e)
     const key = fileKey(at.host, at.path), epoch = sessionEpoch, current = ++seq
-    const overlappedWrite = activeWrites.has(key)
-    fileSeq.set(key, current)
-    known.delete(key)
-    const r = await readRemote($, e, at)
-    // 写入落盘前读到的完整内容也可能是旧版。
-    if (!overlappedWrite && !activeWrites.has(key) && sessionEpoch === epoch && fileSeq.get(key) === current
+    const overlappedWrite = activeWrites.has(key), written = fileSeq.get(key), reader = readerKey(key, e.agentId)
+    lastRead.set(reader, current)
+    known.get(key)?.delete(e.agentId)
+    const { sha, ...r } = await readRemote($, e, at)
+    // 写入落盘前读到的完整内容也可能是旧版。别的代理同时在读不影响这次。
+    if (!overlappedWrite && !activeWrites.has(key) && sessionEpoch === epoch && fileSeq.get(key) === written && lastRead.get(reader) === current
       && !readOnly(at.path) && r.result?.type === 'text') {
       const f = r.result.file
-      if (f.startLine === 1 && f.numLines === f.totalLines && !f.truncatedByTokenCap && !/<redacted>|\uFFFD/.test(f.content)) known.add(key)
+      if (f.startLine === 1 && f.numLines === f.totalLines && !f.truncatedByTokenCap && !/<redacted>|\uFFFD/.test(f.content)) {
+        if (!known.has(key)) known.set(key, new Map())
+        known.get(key)!.set(e.agentId, { sha: sha ?? null })
+      }
     }
     return r
   }).catch(($, e, next) => remote(e.file_path) ? { deny: `读不到 ${e.file_path}。${next.error.message}` } : next(e))
 
   // 内部调用拥有自己的编号。独立 file_write 不能拿走等待授权的 Write 的记录。
   on('tool.call', { tool: FILE_WRITE }, async ($, e, next) => {
+    const key = fileKey(String(e.host), String(e.path))
+    if (activeWrites.has(key)) return busy
     if (next.origin.plugin === $.plugin.name && e.tool_use_id) {
-      const queue = pendingWrites.get(fileKey(String(e.host), String(e.path)))
+      const queue = pendingWrites.get(key)
       const intent = queue && [...queue].find(item => !item.callId && matchesWrite(item, e))
       if (intent) {
         intent.callId = e.tool_use_id
@@ -161,33 +181,33 @@ export const register: Register = (on, options) => {
     const path = String(e.path ?? '')
     const key = fileKey(String(e.host), path), bound = writesById.get(e.tool_use_id)
     if (bound && (bound.key !== key || !matchesWrite(bound, e))) return { deny: '远端写入参数被意外改写，已拒绝执行。' }
-    if (e.conn || !path.startsWith('/')) return next(e)
+    if (!path.startsWith('/')) return next(e)
+    if (activeWrites.has(key)) return busy
     const matches = bound ? [bound] : [...(pendingWrites.get(key) ?? [])].filter(item => !item.callId && matchesWrite(item, e))
-    const active = activeWrites.get(key) ?? 0
     if (matches.length && e.mode !== 'create') {
-      if (active) return { deny: '同一文件正在写入，请等写入完成后重新用 Read 读全再 Write。' }
-      if (!known.has(key) || !matches.some(item => item.epoch === sessionEpoch && item.seq === fileSeq.get(key))) {
+      const version = known.get(key)?.get(e.agentId)
+      if (!version || !matches.some(item => item.epoch === sessionEpoch && item.version === version)) {
         return { deny: '写入等待确认期间文件读取状态已变化，请重新用 Read 读全后再 Write。' }
       }
     }
     const epoch = callEpochs.get(e.tool_use_id) ?? sessionEpoch, current = ++seq
-    activeWrites.set(key, active + 1)
+    activeWrites.add(key)
     fileSeq.set(key, current)
+    // Read 已确认远端没有 sha256sum 时，连续写入也不能要求它核对摘要。
+    const canCheck = known.get(key)?.get(e.agentId)?.sha !== null
     known.delete(key)
-    let grant = false
     try {
       const r = await next(e)
-      const whole = e.content !== undefined && e.edits === undefined && e.mode !== 'append' && !readOnly(path)
-      grant = whole && !r.isError && r.deny === undefined && epoch === sessionEpoch
-        && matches.every(item => item.epoch === epoch) && active === 0 && fileSeq.get(key) === current
+      if (typeof e.content === 'string' && e.edits === undefined && e.mode !== 'append' && e.after === undefined
+        && !readOnly(path) && !e.conn && !r.isError && r.deny === undefined && matches.every(item => item.epoch === epoch)) {
+        const sha = canCheck ? await sha256(e.content) : null
+        if (epoch === sessionEpoch && fileSeq.get(key) === current && (lastRead.get(readerKey(key, e.agentId)) ?? 0) < current) known.set(key, new Map([[e.agentId, { sha }]]))
+      }
       return r
     } finally {
-      const remaining = activeWrites.get(key)! - 1
-      if (remaining) activeWrites.set(key, remaining)
-      else activeWrites.delete(key)
+      activeWrites.delete(key)
       // 即使写入失败，也不能再依据写入期间读到的版本覆盖文件。
       fileSeq.set(key, ++seq)
-      if (grant && !remaining) known.add(key)
     }
   }).catch(($, e, next) => ({ deny: `远端写入出错，请用 Read 确认文件内容。${next.error.message}` }))
 
@@ -271,7 +291,7 @@ export const register: Register = (on, options) => {
     ? next(e) : { deny: `无法启动远端 Monitor。${next.error.message}` })
 
   // 待确认的覆写须保留到授权返回，才能识别并拒绝跨会话的旧请求。
-  on('session.end', ($, e, next) => { sessionEpoch++; known.clear(); fileSeq.clear(); return next(e) })
+  on('session.end', ($, e, next) => { sessionEpoch++; known.clear(); fileSeq.clear(); lastRead.clear(); return next(e) })
     .catch(($, e, next) => next(e))
 
   on('prompt.context', async ($, e, next) => {

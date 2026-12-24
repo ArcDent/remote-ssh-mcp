@@ -40,6 +40,7 @@ export function registerFiles(server: McpServer, on: ToolFilter): void {
         host: hostArg,
         path: pathArg,
         content: z.string().optional(),
+        expect_sha: z.string().regex(/^[0-9a-f]{64}$/).optional().describe("供配套插件用：文件现在的 sha256 和它一致才覆盖"),
         edits: editsArg,
         after: z.string().optional().describe("写完后在主机上跑的命令，如 nginx -t && systemctl reload nginx；失败就放回原文件再跑一次，最多跑 300 秒。会断开登录的改动（sshd、防火墙）不要用它"),
         mode: z.enum(["overwrite", "append", "create"]).default("overwrite"),
@@ -48,7 +49,10 @@ export function registerFiles(server: McpServer, on: ToolFilter): void {
         conn: connArg,
       },
     },
-    ({ host, path, content, edits, mode, backup, sudo, pswd, conn, after }, extra) => {
+    ({ host, path, content, expect_sha: expectSha, edits, mode, backup, sudo, pswd, conn, after }, extra) => {
+      if (expectSha !== undefined && (content === undefined || edits !== undefined || mode !== "overwrite")) {
+        return text("expect_sha 只能在整份覆盖时用。", true);
+      }
       if (after !== undefined) {
         if (mode === "append") return text("after 不能和 mode append 一起用。", true);
         const refusal = checkCommand(after, undefined, false, on("reboot"));
@@ -59,7 +63,7 @@ export function registerFiles(server: McpServer, on: ToolFilter): void {
         if (mode !== "overwrite") return text(`edits 不能和 mode ${mode} 一起用。`, true);
         return editFile(host, path, edits, backup, extra, { sudo, pswd, conn }, after);
       }
-      const script = writeScript(path, mode, backup, { bytes: Buffer.byteLength(content!), after });
+      const script = writeScript(path, mode, backup, { bytes: Buffer.byteLength(content!), expectSha, after });
       return write(host, script, { stdin: content, extra, sudo, pswd, conn }, after);
     },
   );
@@ -129,7 +133,7 @@ export function writeScript(
   const { expectSha, after, bytes, afterS = AFTER_S } = o;
   const unchanged = expectSha
     ? `[ -f "$p" ] && [ "$(sha256sum < "$p" | cut -d' ' -f1)" = ${shQuote(expectSha)} ] || ` +
-      `{ echo "$p changed since it was read; read it again and retry" >&2; exit 1; }`
+      `{ echo "$p 读过以后又被改了，没有写入；请重新读取再改。" >&2; exit 1; }`
     : "";
   return `set -e
 p=${shQuote(path)}
@@ -156,6 +160,8 @@ fi
 if [ ${shQuote(mode)} = append ]; then
   cat "$t" >> "$p"; echo "appended to $p ($(wc -c < "$p") bytes now)"; exit 0
 fi
+${unchanged && `# 传内容要时间，期间文件可能又被改了。
+${unchanged}`}
 if [ ${shQuote(mode)} != create ] && [ -e "$p" ]; then
   owner() { stat -c %u:%g "$1" 2>/dev/null || stat -f %u:%g "$1"; }
   o=$(owner "$p")
@@ -172,7 +178,7 @@ if [ ${shQuote(mode)} != create ] && [ -e "$p" ]; then
 else
   chmod "$(printf '%o' $((0666 & ~$(umask))))" "$t"
 fi
-${mode === "create" ? `ln "$t" "$p" 2>/dev/null || { check_new; mv "$t" "$p"; }` : `mv -f "$t" "$p"`}
+${mode === "create" ? `if ln "$t" "$p" 2>/dev/null; then rm -f "$t"; else check_new; mv "$t" "$p"; fi` : `mv -f "$t" "$p"`}
 ${after === undefined ? "" : `timed_out() {
   echo 'after 跑了 ${afterS} 秒还没结束，已停掉并放回原文件。新内容可能已经被服务加载，请检查。' >&2
   exit 124

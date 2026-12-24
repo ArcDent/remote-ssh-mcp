@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,7 +61,53 @@ describe("写入前检查", () => {
   });
   const registerTool = vi.fn();
   registerFiles({ registerTool } as never, () => true);
-  const call = registerTool.mock.calls[0][2];
+  const [, { inputSchema }, call] = registerTool.mock.calls[0];
+
+  it("expect_sha 只接受 64 位小写十六进制值，只能配 content 整份覆盖", () => {
+    const sha = inputSchema.expect_sha;
+    const expect_sha = "a".repeat(64);
+    expect(sha.safeParse(expect_sha).success).toBe(true);
+    expect(sha.safeParse(expect_sha.toUpperCase()).success).toBe(false);
+    expect(sha.safeParse(expect_sha.slice(1)).success).toBe(false);
+    for (const args of [{ mode: "append", content: "" }, { mode: "create", content: "" }, { mode: "overwrite", edits: [{ old: "a", new: "b" }] }]) {
+      const r = call({ ...args, expect_sha }, {});
+      expect(r.isError).toBe(true);
+      expect(r.content[0].text).toBe("expect_sha 只能在整份覆盖时用。");
+    }
+    expect(runRaw).not.toHaveBeenCalled();
+  });
+
+  it("整份覆盖前核对 expect_sha，文件变化后整份覆盖和 edits 都拒绝写入", async () => {
+    const path = join(dir, "checked");
+    writeFileSync(path, "old");
+    const expect_sha = createHash("sha256").update("old").digest("hex");
+    const args = { path, mode: "overwrite", backup: false };
+    const write: typeof runRaw = async (_, script, opts) => {
+      const { status, stdout, stderr } = local(script, opts!.stdin as string);
+      return { code: status, stdout, stderr, timedOut: false, timeoutS: 60 };
+    };
+    vi.mocked(runRaw).mockImplementationOnce(write);
+    expect((await call({ ...args, content: "新", expect_sha }, {})).isError).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe("新");
+    for (const data of [{ content: "改", expect_sha }, { edits: [{ old: "old", new: "改" }] }]) {
+      if (data.edits) vi.mocked(runRaw).mockResolvedValueOnce({ code: 0, stdout: Buffer.from("old").toString("base64"), stderr: "", timedOut: false, timeoutS: 60 });
+      vi.mocked(runRaw).mockImplementationOnce(write);
+      const r = await call({ ...args, ...data }, {});
+      expect(r.isError).toBe(true);
+      expect(r.content[0].text).toContain(`${path} 读过以后又被改了，没有写入；请重新读取再改。`);
+      expect(readFileSync(path, "utf8")).toBe("新");
+    }
+  });
+
+  it("传内容期间文件被改过，也拒绝写入", () => {
+    const path = join(dir, "racing");
+    writeFileSync(path, "old");
+    const script = writeScript(path, "overwrite", false, { expectSha: createHash("sha256").update("old").digest("hex") });
+    const r = local(`cat() { command cat; printf 别人写的 > '${path}'; }\n${script}`, "新");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("读过以后又被改了");
+    expect(readFileSync(path, "utf8")).toBe("别人写的");
+  });
 
   it("解析链接后拒绝目录和非普通文件，不做备份", () => {
     const link = join(dir, "link"), fifo = join(dir, "fifo");
@@ -114,6 +161,14 @@ ${writeScript(p, "overwrite", true)}`);
     expect(local(`ln() { echo other > "$2"; command ln "$@"; }\n${script}`).stderr).toContain(`${p} 已经存在`);
     expect(readFileSync(p, "utf8")).toBe("other\n");
     expect(local(`ln() { return 1; }\n${writeScript(p + "2", "create", true)}`).status).toBe(0);
+  });
+
+  it("create 的 after 列出整个目录时只有目标文件", () => {
+    const folder = join(dir, "package");
+    const r = local(writeScript(join(folder, "target"), "create", true, { after: `ls -A '${folder}'` }));
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("target\n");
+    expect(r.stdout).not.toContain(".mcp-write.");
   });
 
   it("上传中途断线时不替换，也不留下临时文件", () => {

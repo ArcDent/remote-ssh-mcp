@@ -4,6 +4,18 @@ const pdf = { tool: 'Read', tool_use_id: 'pdf', file_path: '/ssh/web/a.PDF' } as
 const notebook = { ...pdf, tool_use_id: 'ipynb', file_path: '/ssh-sudo/web/a.ipynb' }
 const reply = (text: string) => ({ value: { content: [{ type: 'text' as const, text }], isError: false } })
 
+test('文本摘要不进入正文，没有 sha256sum 时仍按行数读取', async ($, on) => {
+  const read = { ...pdf, file_path: '/ssh/web/a' }, body = 'b'.repeat(64)
+  let output = ''
+  on('mcp.call', () => reply(output))
+  for (const header of ['a'.repeat(64) + '\n', '']) {
+    output = `exit=0\n${header}2 2\n${body}\n尾`
+    expect((await $.tool.run(read)).result).toEqual({ type: 'text', file: {
+      filePath: read.file_path, content: `${body}\n尾`, numLines: 2, startLine: 1, totalLines: 2,
+    } })
+  }
+})
+
 test('图片限 3 MiB，PNG 边长最多 8000，大小与预检不符时不返回图片', async ($, on) => {
   let size = 3145729, reads = 0
   const header = '\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x1f@\0\0\x1f'
