@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -5,7 +6,7 @@ import { z } from "zod";
 import { checkCommand, stdinIsScript } from "../guard.js";
 import { assertHost } from "../hosts.js";
 import { formatResult, formatSections, text, withHeader } from "../output.js";
-import { clampTimeout, connArgs, localFile, probeHost, type SshResult, Tap } from "../ssh.js";
+import { clampTimeout, connArgs, Gate, localFile, MAX_SESSIONS_PER_HOST, probeHost, type SshResult, Tap } from "../ssh.js";
 import {
   connArg, hostArg, maxCharsArg, pickSudoPassword, progressReporter, runRaw, sudoArgs, sudoRefusal, timeoutArg, type ToolExtra,
   type ToolFilter,
@@ -41,6 +42,9 @@ export function registerPipe(server: McpServer, on: ToolFilter): void {
   );
 }
 
+/** 来源要等去处来读才会结束，去处又要等连接名额。来源最多占一半，免得同一台主机上的几次传输互相等死。 */
+const sources = new Map<string, Gate>();
+
 async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise<CallToolResult> {
   const from = "host" in a.from ? a.from : undefined;
   const file = "file" in a.from ? localFile(a.from.file) : undefined;
@@ -58,7 +62,10 @@ async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise
     const refusal = checkCommand(readFileSync(file, "utf8"), undefined, false, rebootTool);
     if (refusal) return text(refusal, true);
   }
-  // 两端都先连上再开始传：来源连不上时，去处会收到空的输入，`cat > 文件` 这类命令就把文件清空了。
+  const noOutput = (r: SshResult) => withHeader("来源没有输出就失败了，去处的命令没有运行。", {
+    ...formatResult(r, a.max_chars, a.redact), isError: true,
+  });
+  // 两端都先连上再开始传，连不上时能说清是哪台。
   for (const e of ends) {
     const probe = await probeHost(e.host, connArgs(e.host, e.conn ?? {}), extra.signal);
     if (probe.failure) {
@@ -67,13 +74,16 @@ async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise
     }
   }
 
-  if (extra.signal?.aborted) return formatResult({
+  const slot = from && (sources.get(from.host) ?? new Gate(MAX_SESSIONS_PER_HOST / 2));
+  if (slot) sources.set(from.host, slot);
+  if (!(slot ? await slot.enter(extra.signal) : !extra.signal?.aborted)) return formatResult({
     code: null, stdout: "", stderr: "", timedOut: false, timeoutS: clampTimeout(a.timeout), cancelled: true, durationMs: 0,
   }, a.max_chars, a.redact);
 
   const timeoutS = clampTimeout(a.timeout);
   const onTick = progressReporter(extra, timeoutS);
   const tap = new Tap();
+  const readable = once(tap, "readable");
   // 去处先结束时停掉来源，免得来源的输出没人读，一直等到超时。
   const stopFrom = new AbortController();
   const signal = extra.signal ? AbortSignal.any([extra.signal, stopFrom.signal]) : stopFrom.signal;
@@ -88,7 +98,14 @@ async function pipe(a: PipeArgs, extra: ToolExtra, rebootTool: boolean): Promise
     fromDone = true;
     if (!tap.writableEnded) tap.end();
     return r;
-  });
+  }).finally(() => slot?.leave());
+  // readable 不取走首块，空流结束也会触发它。此时得等退出码，否则 cat > 文件会清空目标。
+  await Promise.race([readable, source]);
+  if (!tap.bytes) {
+    const r = await source;
+    if (signal.aborted) return noOutput({ ...r, cancelled: true });
+    if (r.code !== 0 || r.timedOut || r.remoteTimedOut || r.cancelled) return noOutput(r);
+  }
   const sink = runRaw(a.to.host, a.to.cmd, {
     timeoutS, stdin: tap, extra, onTick, sudo: a.to.sudo, pswd: a.to.pswd, conn: a.to.conn,
   }).then((r) => {
@@ -120,13 +137,17 @@ function readLocal(file: string, tap: Tap, timeoutS: number, signal: AbortSignal
   return new Promise((resolve) => {
     const rs = createReadStream(file);
     const done = (code: number, stderr = "") => {
+      clearTimeout(timer);
       signal.removeEventListener("abort", stop);
       resolve({ code, stdout: "", stderr, timedOut: false, timeoutS, durationMs: Date.now() - started });
     };
     const stop = () => {
       rs.destroy();
-      done(1, "传输中途停止，文件没读完\n");
+      done(1, signal.aborted ? "传输中途停止，文件没读完\n" : `读取本机文件超时（上限 ${timeoutS} 秒）。\n`);
     };
+    // 首块到达前，去处的超时还没有开始计时。
+    const timer = setTimeout(stop, timeoutS * 1000);
+    rs.once("data", () => clearTimeout(timer));
     signal.addEventListener("abort", stop, { once: true });
     rs.on("error", (e) => done(1, `${e.message}\n`));
     rs.on("end", () => done(0));
