@@ -119,6 +119,6 @@ export function registerCloudflare(server: McpServer, on: ToolFilter): void {
         max_chars: maxCharsArg,
       },
     },
-    (a, extra) => cfCall(a, { dir: process.env.SSH_MCP_CF_TOKEN_DIR }, extra.signal),
+    (a, extra) => cfCall({ ...a, account: a.account ?? names[0] }, { dir: process.env.SSH_MCP_CF_TOKEN_DIR }, extra.signal),
   );
 }
