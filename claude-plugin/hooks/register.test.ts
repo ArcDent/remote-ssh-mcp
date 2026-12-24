@@ -207,12 +207,16 @@ for (const visible of [false, true]) {
     expect(block!.name).toBe('remoteHosts')
     for (const text of ['/ssh-sudo/<别名>/', 'PDF', '.ipynb', 'Monitor', 'tail -F', ...names.slice(2)]) expect(block!.text).toContain(text)
     expect(block!.text).toContain('- 读写文件用 Read、Edit、Write，路径写 /ssh/<别名>/<绝对路径>，要 root 权限写 /ssh-sudo/<别名>/<绝对路径>；覆盖和修改前会自动备份到 ~/ops-backups/ 并保留权限，含 <redacted> 打码的文件可直接用 Edit 局部修改。Read 支持文本、图片、PDF 和 .ipynb。图片和 PDF 只能用登录用户读取，PDF 和 .ipynb 只读。' + (visible ? '只有要带 after 或追加时才直接调 file_write。' : ''))
-    expect(block!.text).toContain('- 实时盯远端日志或条件轮询用 Monitor，必须以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <单条命令或简单 while/until 轮询> 开头；/ssh/ 和 /ssh-sudo/ 是虚拟路径而非本机挂载目录，写进多行脚本或循环体不会走远端。')
+    expect(block!.text).toContain("- 实时盯远端日志或条件轮询用 Monitor，必须以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <单条命令或简单 while/until 轮询> 开头，要过滤就直接在后面接管道，如 2>&1 | grep -E 'ERROR|^tail:'；/ssh/ 和 /ssh-sudo/ 是虚拟路径而非本机挂载目录，写进多行脚本或循环体不会走远端。")
     expect(block!.text.includes('直接调 file_write')).toBe(visible)
     expect(block!.text).not.toContain('exec')
+    names = ['exec', 'monitor_open']
+    const wait = (await blocks())[0]!.text
+    expect(wait).toContain('几分钟内能等到的，用一条 exec 把触发、等待、取结果做完，timeout 设够，不用 Monitor。要长时间盯着、每条新日志都要马上处理时才用 Monitor，必须以 tail -F /ssh/<别名>/<路径>')
+    expect(wait).not.toContain('实时盯远端日志或条件轮询')
     names = ['exec']
     const text = (await blocks())[0]!.text
-    for (const word of ['优先用 exec', 'PowerShell', 'redact:false', 'cd /ssh/', '仅对本次有效', 'ssh、scp、rsync', '没读全']) expect(text).toContain(word)
+    for (const word of ['优先用 exec，直接调用，不用先搜索工具', 'PowerShell', 'redact:false', 'cd /ssh/', '仅对本次有效', 'ssh、scp、rsync', '没读全']) expect(text).toContain(word)
     for (const word of ['file_write', 'Monitor', 'Edit', 'ssh_port']) expect(text).not.toContain(word)
     names = ['monitor_open']
     expect(await blocks()).toEqual([])
