@@ -151,6 +151,8 @@ esac\n`, { mode: 0o755 });
 
 describe("reboot 按系统执行", () => {
   const host = "test-host";
+  const oldId = "0b32a5bf-c610-4b8d-a752-9af4178358d2";
+  const newId = "38ed3799-8c88-41ba-a7dc-fcee356ebebc";
   const extra = { signal: new AbortController().signal } as ToolExtra;
   const result = (code: number, stdout = "", stderr = "") => ({ code, stdout, stderr, timedOut: false, timeoutS: 15 });
   afterEach(() => { vi.resetAllMocks(); vi.useRealTimers(); });
@@ -183,6 +185,25 @@ describe("reboot 按系统执行", () => {
     expect(runRaw).toHaveBeenCalledTimes(1);
   });
 
+  it("Linux 只比较最后一个 boot_id，登录时间变化或读不到编号都不算重启", async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeHost).mockResolvedValue({ timeout: false, msys: false, os: "Linux" });
+    vi.mocked(runRaw).mockResolvedValueOnce(result(0, `10:00 ${newId}\n${oldId}\n`))
+      .mockResolvedValueOnce(result(0, `10:01\n${oldId}\n`)).mockResolvedValueOnce(result(0, "10:02\n"))
+      .mockResolvedValueOnce(result(0, `10:03\n${newId}\n`)).mockResolvedValueOnce(result(0, "none"));
+    const pending = reboot({ host, wait: 30 }, extra);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await pending).content[0].text).toContain("重启完成：约 10 秒后回来，boot_id 已变。");
+  });
+
+  it.each(["user@host: Permission denied (publickey).", "Host key verification failed."])("进 BIOS 时 %s 不算掉线", async (message) => {
+    vi.mocked(probeHost).mockResolvedValue({ timeout: false, msys: false, os: "Linux" });
+    vi.mocked(runRaw).mockResolvedValueOnce(result(0, oldId)).mockResolvedValueOnce(result(255, "", message + "\n"));
+    const r = await reboot({ host, wait: 30, firmware_setup: true }, extra);
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toBe(`主机连得上，但登录被拒绝：${message}。没法确认有没有重启进设置界面。`);
+  });
+
   it("Windows 进 BIOS 时查询失败不算掉线，直到 ssh 返回 255；sudo: false 不提示已忽略", async () => {
     vi.useFakeTimers();
     vi.mocked(probeHost).mockResolvedValue({ timeout: false, msys: false, os: "" });
@@ -190,14 +211,14 @@ describe("reboot 按系统执行", () => {
     const pending = reboot({ host, wait: 30, firmware_setup: true, sudo: false }, extra);
     await vi.advanceTimersByTimeAsync(5000);
     const r = await pending;
-    expect(r.content[0].text).toBe("已重启进 BIOS/UEFI 设置：约 5 秒后主机掉线，主机停在设置界面，需要有人到机器前操作。");
+    expect(r.content[0].text).toBe("已发出重启进 BIOS/UEFI 设置的命令：约 5 秒后主机掉线。有没有停在设置界面，要到机器前确认。");
     expect(runRaw).toHaveBeenCalledTimes(3);
   });
 
   it.each(["Linux", ""])('os=%j 进 BIOS 一直没掉线时，只有 Linux 提示清除已设的固件标记', async (os) => {
     vi.useFakeTimers();
     vi.mocked(probeHost).mockResolvedValue({ timeout: false, msys: false, os });
-    vi.mocked(runRaw).mockResolvedValue(result(0, os === "Linux" ? "old-id" : "120"));
+    vi.mocked(runRaw).mockResolvedValue(result(0, os === "Linux" ? oldId : "120"));
     const pending = reboot({ host, wait: 30, firmware_setup: true }, extra);
     await vi.advanceTimersByTimeAsync(30_000);
     const r = await pending;
@@ -209,7 +230,7 @@ describe("reboot 按系统执行", () => {
   it("带 conn 时启动探测和重启后的查询保留实际参数与取消信号", async () => {
     const conn = { port: 2222, user: "other" };
     vi.mocked(probeHost).mockResolvedValue({ timeout: false, msys: false, os: "Linux" });
-    vi.mocked(runRaw).mockResolvedValueOnce(result(0, "old-id")).mockResolvedValueOnce(result(0, "new-id"))
+    vi.mocked(runRaw).mockResolvedValueOnce(result(0, oldId)).mockResolvedValueOnce(result(0, newId))
       .mockResolvedValueOnce(result(0, "none"));
     expect((await reboot({ host, wait: 30, conn }, extra)).isError).not.toBe(true);
     expect(probeHost).toHaveBeenCalledWith(host, connArgs(host, conn), extra.signal);

@@ -157,23 +157,29 @@ export async function reboot(a: RebootArgs, extra: ToolExtra): Promise<CallToolR
   const start = win
     ? await runRaw(host, powershellCommand("powershell", windowsRebootScript(fw)), opts)
     : await runRaw(host, sh(linuxStartScript(fw)), { ...opts, sudo: a.sudo, pswd: a.pswd });
-  const oldId = start.stdout.trim();
+  // 登录提示可能带时间，不能把它算进 boot_id。
+  const bootValue = (out: string) => win ? out.trim()
+    : out.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi)?.at(-1)?.toLowerCase() ?? "";
+  const oldId = bootValue(start.stdout);
   if (start.code !== 0 || (!win && !oldId)) {
     if (win) start.stderr = decodeClixml(start.stderr);
     return result({ ...formatResult(start), isError: true });
   }
   const readCmd = win ? powershellCommand("powershell", WINDOWS_UPTIME) : READ_BOOT_ID;
+  let loginError = "";
   const read = async () => {
     if (extra.signal.aborted) throw new Error("客户端取消了调用，主机可能正在重启。");
     const r = await runRaw(host, readCmd, { ...opts, timeoutS: 15 });
     if (r.cancelled) throw new Error("客户端取消了调用，主机可能正在重启。");
+    if (fw && r.code === 255 && /Permission denied|Host key verification failed/.test(r.stderr)) loginError = r.stderr.trim();
     if (r.timedOut || r.code === 255 || r.code === null) return null;
-    return r.code === 0 ? r.stdout.trim() : "";
+    return r.code === 0 ? bootValue(r.stdout) : "";
   };
   const onTick = progressReporter(extra, wait);
   if (fw) {
     const w = await waitForFirmware(read, win ? windowsBack : (v) => v !== oldId, wait, onTick);
-    if (w.state === "down") return result(text(`已重启进 BIOS/UEFI 设置：约 ${w.downS} 秒后主机掉线，主机停在设置界面，需要有人到机器前操作。`));
+    if (loginError) return result(text(`主机连得上，但登录被拒绝：${loginError}。没法确认有没有重启进设置界面。`, true));
+    if (w.state === "down") return result(text(`已发出重启进 BIOS/UEFI 设置的命令：约 ${w.downS} 秒后主机掉线。有没有停在设置界面，要到机器前确认。`));
     if (w.state === "booted") return result(text("主机没停在设置界面，直接回系统了。", true));
     const warning = win ? "" : `进 BIOS/UEFI 设置的标记已经设好，下一次重启会停在设置界面；不需要时以 root 运行 ${login1} SetRebootToFirmwareSetup b false 清掉。`;
     return result(text(`等了 ${wait} 秒主机一直没掉线，重启命令可能没生效。${warning}`, true));
