@@ -17,16 +17,16 @@
 
 ## 实测对比
 
-用同一套 10 道 Linux 运维题，对 DeepSeek v4.1 Flash 进行实际测试，每题每种模式跑一次，结果如下：
+用同一套 10 道 Linux 运维题，对 DeepSeek v4.1 Flash 进行实际测试，每题每种模式跑 3 次取平均，结果如下：
 
-- 在三种模式下均 10/10 满分通过
-- 相比只用 Bash 和 SSH，装上 `remote-ssh-mcp` 和 `remote-files` 插件后，每题平均少用 **57%** Token，耗时缩短 **51%**
+- 在三种模式下均 30/30 满分通过
+- 相比只用 Bash 和 SSH，装上 `remote-ssh-mcp` 和 `remote-files` 插件后，每题平均少用 **51%** Token，耗时缩短 **38%**
 - 装上插件后，LLM 全程没有手敲 ssh 命令，因而也规避了可能出现的拼写问题
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-ds-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmark-ds-light.svg">
-  <img alt="remote-ssh-mcp 实测（2026 年 12 月）：不用工具、只装 MCP、MCP 加插件三种模式的每题平均 Token 分别为 249k、129k、107k，平均总耗时分别为 48.3、27.4、23.5 秒。" src="docs/assets/benchmark-ds-light.svg">
+  <img alt="remote-ssh-mcp 实测（2026 年 12 月）：不用工具、只装 MCP、MCP 加插件三种模式的每题平均 Token 分别为 226k、116k、110k，平均总耗时分别为 49.3、29.5、30.7 秒。" src="docs/assets/benchmark-ds-light.svg">
 </picture>
 
 ## 安装
@@ -105,7 +105,7 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 
 未默认暴露的工具通过 `SSH_MCP_TOOLS` 按需开启
 
-- Claude Code 按需加载工具说明，可以直接设为 `all`
+- Claude Code 开场只加载 `exec` 的说明，其余工具用到才加载，可以直接设为 `all`
 - Codex 开场全量加载，建议只开用得到的工具。各工具参数与返回格式见 [docs/tools.md](docs/tools.md)。
 
 ## 配置

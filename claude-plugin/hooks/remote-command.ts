@@ -145,29 +145,24 @@ function beforeComment(args: string) {
   return args
 }
 
-function monitorHasPipe(args: string) {
-  let quoted = '', hasPipe = false
+function splitPipes(args: string) {
+  const parts: string[] = []
+  let quoted = '', start = 0
   for (let i = 0; i < args.length; i++) {
     const c = args[i]!
-    if (quoted === "'") {
-      if (c === "'") quoted = ''
-      continue
-    }
-    if (c === '\\') { i++; continue }
-    if (c === '`' || (c === '$' && args[i + 1] === '(')) return false
+    if (c === '\\' && quoted !== "'") { i++; continue }
     if (quoted) {
       if (c === quoted) quoted = ''
       continue
     }
     if (c === "'" || c === '"') { quoted = c; continue }
-    if (c === '<' || c === '>') return false
     if (c === '|') {
-      const start = i
-      while (args[i + 1] === '|') i++
-      if (i === start) hasPipe = true
+      parts.push(args.slice(start, i))
+      start = i + 1
     }
   }
-  return !quoted && hasPipe
+  parts.push(args.slice(start))
+  return parts
 }
 
 function monitorUsesVirtualPath(command: string) {
@@ -208,16 +203,32 @@ function parse(command: string, monitor: boolean): Route {
   }
   const path = /^(?:(?:[^\s'"|;&<>]|'[^'\r\n]*'|"[^"\r\n]*")+[ \t]+)*?(?=['"]?\/ssh(?:-sudo)?\/)/.exec(args)
   if (!path) return monitor && /<[ \t]*['"]?\/ssh(?:-sudo)?\//.test(args) ? unsupported : local
-  if (monitor && !/[\r\n\0]/.test(command) && monitorHasPipe(args)) {
-    return { kind: 'deny', reason: '远端 Monitor 不支持管道，请去掉 | 后直接监控原文件，例如 tail -F /ssh/<别名>/<路径>；需要复杂过滤请改用 exec。' }
+  if (monitor && !/[\r\n\0]/.test(command)) {
+    const parts = splitPipes(args)
+    if (parts.length > 1) {
+      const left = parts.shift()!
+      const redirect = /\s+(2>&1|2>\/dev\/null)\s*$/.exec(left)
+      const route = parse(start[0] + left.slice(0, redirect?.index), true)
+      if (route.kind !== 'remote') return invalid
+      // 管道里的命令默认攒够一块才输出，mawk 连输入也攒，不改成逐行的话匹配行迟迟收不到。
+      const rest = parts.map(part => part.replace(/^\s*(?=(?:[ef]?grep|sed|cut|tr|uniq|jq)(?:\s|$))/, '$&stdbuf -oL ')
+        .replace(/^\s*m?awk(?=\s)/, '$& -W interactive'))
+      return { ...route, cmd: `${route.cmd}${redirect ? ` ${redirect[1]}` : ''} |${rest.join('|')}` }
+    }
   }
   if (/[\r\n\0]/.test(command) || /[|<>`]|\$\(/.test(args) || virtualPrefix.test(start[0])) return invalid
   if (tool === 'cd') return inDirectory(args, monitor)
-  const at = location(args.slice(path[0].length).trimEnd())
+  const file = args.slice(path[0].length).trimEnd()
+  const trailing = monitor ? /^("[^"]*"|'[^']*'|\S+)[ \t]+(-.*)$/.exec(file) : null
+  const at = location(trailing?.[1] ?? file)
   if (!at || /[;&]/.test(args)) return invalid
   const rawFlags = path[0].trim()
   if (rawFlags && !simple(rawFlags)) return invalid
   const flags = rawFlags ? words(rawFlags) : []
+  if (trailing) {
+    if (!simple(trailing[2]!)) return invalid
+    flags.push(...words(trailing[2]!))
+  }
   if (tool === 'tail') {
     const tail = inspectTail(flags, false)
     if (!tail.valid) return invalid

@@ -61,31 +61,49 @@ test('直接指定路径和先 cd 时，GNU tail 的跟踪参数都要用 Monito
   expect(parseBashRemote('tail +50F /ssh/web/log').kind).toBe('deny')
 })
 
-test('远端 Monitor 的单管道给出具体指引，其他拒绝和本机路由不变', async ($, on) => {
-  const reason = '远端 Monitor 不支持管道，请去掉 | 后直接监控原文件，例如 tail -F /ssh/<别名>/<路径>；需要复杂过滤请改用 exec。'
+test('远端 Monitor 转发管道，把每段都改成逐行输出，Bash 仍拒绝', () => {
+  for (const [command, cmd, sudo] of [
+    ['tail -F /ssh/web2/var/log/app/worker.log | grep --line-buffered ERROR',
+      "tail -F '/var/log/app/worker.log' | stdbuf -oL grep --line-buffered ERROR", false],
+    ["tail -F /ssh/web2/var/log/app/worker.log 2>&1 | grep -E 'ERROR|^tail: |No such file'",
+      "tail -F '/var/log/app/worker.log' 2>&1 | stdbuf -oL grep -E 'ERROR|^tail: |No such file'", false],
+    ['tail -F /ssh/web2/var/log/app/worker.log -n 0 | grep ERROR | cut -c1-200',
+      "tail -F -n 0 '/var/log/app/worker.log' | stdbuf -oL grep ERROR | stdbuf -oL cut -c1-200", false],
+    ["tail -F /ssh/web2/var/log/app/worker.log 2>&1 | awk '/ERROR|FATAL/ {n=4} n>0 {print $0; fflush(); n--}'",
+      "tail -F '/var/log/app/worker.log' 2>&1 | awk -W interactive '/ERROR|FATAL/ {n=4} n>0 {print $0; fflush(); n--}'", false],
+    ['cd /ssh-sudo/web2/var/log && journalctl -fu nginx | grep -i error',
+      "cd '/var/log' && journalctl -fu nginx | stdbuf -oL grep -i error", true],
+    [String.raw`tail -F "/ssh/web2/a b" 2>/dev/null |egrep "err| grep warn" | fgrep a\|grep | uniq`,
+      String.raw`tail -F '/a b' 2>/dev/null |stdbuf -oL egrep "err| grep warn" | stdbuf -oL fgrep a\|grep | stdbuf -oL uniq`, false],
+  ] as const) {
+    expect(parseMonitorRemote(command)).toEqual({ kind: 'remote', host: 'web2', sudo, cmd })
+    expect(parseBashRemote(command).kind).toBe('deny')
+  }
+  expect(parseMonitorRemote('tail -F /ssh/web/log -n 0')).toEqual({ kind: 'remote', host: 'web', sudo: false, cmd: "tail -F -n 0 '/log'" })
+})
+
+test('远端 Monitor 不检查管道右侧，仍拒绝多行命令，本机管道留在本机', async ($, on) => {
   const invalid = '远端命令只支持单台主机、单个静态路径和单行简单命令，复杂命令请用 exec。'
-  let local = 0
-  on('tool.call', { tool: 'Monitor' }, () => { local++; return { deny: '本机' } })
+  on('tool.call', { tool: 'Bash' }, () => ({ deny: '本机' }))
   for (const command of [
     'tail -F /ssh/web/log | grep err', 'cd /ssh/web/dir && tail -F app.log | grep err',
     'tail -F /ssh-sudo/web/log | grep err | head', 'cd -- "/ssh/web/a b" && tail -F app.log | grep err',
     'tail -F /ssh/web/log | grep ">"', "tail -F /ssh/web/log | grep '<err>'",
     "tail -F /ssh/web/log | grep '$(echo err)'",
+    'cd /ssh/a/d && pwd | cat', 'cd /ssh/a/d && echo a || pwd', 'tail -F /ssh/a/log | cat',
+    ...['|| grep err', '||| grep err', '| grep err > out', '| grep `echo err`', '| grep $(echo err)',
+      '| grep "$(echo err)"', '| grep "`echo err`"', '| grep "err'].map(rest => `tail -F /ssh/web/log ${rest}`),
   ]) {
-    expect(parseMonitorRemote(command)).toEqual({ kind: 'deny', reason })
+    expect(parseMonitorRemote(command).kind).toBe('remote')
     expect(parseBashRemote(command)).toEqual({ kind: 'deny', reason: invalid })
-    expect((await $.tool.call({ ...monitor, command })).deny).toBe(reason)
+    expect((await $.tool.call({ ...bash, command })).deny).toBe(invalid)
   }
   for (const command of [
     'tail -F "/ssh/web/a|b"', 'cd /ssh/web/logs && grep -E "err|warn" app.log',
     "cd /ssh/web/logs && grep 'err|warn' app.log", String.raw`cd /ssh/web/logs && tail -F a\|b`,
+    'tail -F /ssh/web/log | grep err\n', 'tail -F /ssh/web/log | grep err\0',
   ]) expect(parseMonitorRemote(command)).toEqual({ kind: 'deny', reason: invalid })
-  for (const rest of ['|| grep err', '||| grep err', '| grep err > out', '| grep `echo err`', '| grep $(echo err)',
-    '| grep "$(echo err)"', '| grep "`echo err`"', '| grep "err', '| grep err\n', '| grep err\0']) {
-    expect(parseMonitorRemote(`tail -F /ssh/web/log ${rest}`)).toEqual({ kind: 'deny', reason: invalid })
-  }
   expect(parseMonitorRemote('tail -F /var/log/app | grep err')).toEqual({ kind: 'local' })
-  expect(local).toBe(0)
 })
 
 test('Monitor 的 tail 从虚拟路径重定向读入时拒绝，不交给本机', () => {
@@ -192,9 +210,10 @@ test('远端开头但语法不支持时直接拒绝，不交给本机', async ($
     'cd -P /ssh/web/app && pwd', 'cd -L /ssh/web/app && tail -F x', 'cd -P -- "/ssh-sudo/web/app" && pwd',
     'cd /ssh/a/../d && pwd', 'cd /ssh/a/$HOME && pwd', 'cd "/ssh/a/d && pwd',
     'cd /ssh/a/d && ls /ssh/b/x', 'cd /ssh/a/d && tail /ssh-sudo/a/x', 'cd /ssh/a/x;pwd && ls',
-    ...['pwd | cat', 'echo a; pwd', 'echo a || pwd', 'pwd &', 'pwd && ls', 'echo a > x', 'cat < y',
+    ...['echo a; pwd', 'pwd &', 'pwd && ls', 'echo a > x', 'cat < y',
       'echo `pwd`', 'echo $(pwd)', 'pwd\nls', 'echo "a', "echo 'a", 'cat <<EOF\nx\nEOF'].map(s => `cd /ssh/a/d && ${s}`),
-    'tail -F /ssh/a/log | cat', 'tail -f /ssh/a/log /ssh-sudo/a/b', 'tail -f /ssh/b@d/log',
+    'tail -F /ssh/web/a /ssh/web/b | grep a', 'tail -n 5 /ssh/web/log | grep a',
+    'tail -f /ssh/a/log /ssh-sudo/a/b', 'tail -f /ssh/b@d/log',
   ]) {
     expect([command, parseBashRemote(command).kind]).toEqual([command, 'deny'])
     expect([command, parseMonitorRemote(command).kind]).toEqual([command, 'deny'])
@@ -318,6 +337,8 @@ test('Monitor 仅在 monitor_open 授权后交给本机接收脚本，ws 和本�
   expect(rewritten.startsWith("node '")).toBe(true)
   expect(rewritten).toContain("/scripts/monitor-recv.mjs' '/tmp/s'\\''ock' '/tmp/t ok'")
   expect(calls.pop()).toEqual({ tool: open, agentId: 'sub', input: { host: 'web', cmd: "tail -F '/var/log/app'", timeout: 300 } })
+  await $.tool.call({ ...monitor, command: `${monitor.command} -n 0 | grep ERROR` })
+  expect(calls.pop()).toMatchObject({ tool: open, input: { host: 'web', cmd: "tail -F -n 0 '/var/log/app' | stdbuf -oL grep ERROR" } })
   const loop = 'while true; do ls; sleep 1; done'
   for (const [ms, seconds] of [[1, 1], [1500, 2], [2000000, 1800]] as const) {
     await $.tool.call({ ...monitor, command: `cd /ssh-sudo/web/logs && ${loop}`, timeout_ms: ms })

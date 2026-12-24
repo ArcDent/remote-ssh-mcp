@@ -55,6 +55,8 @@ export function registerExec(server: McpServer, on: ToolFilter): void {
         listHosts().map((h) => (shells.has(h) ? `${h} (${shells.get(h)})` : h)).join(", ") +
         (on("reboot") ? "。重启主机，包括 Windows 和重启进 BIOS，都用 reboot 工具。" : ""),
       inputSchema,
+      // Claude Code 开场就加载这个工具，省掉先搜索的一轮
+      _meta: { "anthropic/alwaysLoad": true },
     },
     (args, extra) => exec(args, extra, shells, on),
   );

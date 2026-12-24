@@ -38,7 +38,7 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 | Edit | 只改其中几处，支持 `replace_all`，文件最大 1 MB；拒绝改写远端 PDF 与 `.ipynb` |
 | Write | 新建文件，或整份覆盖这次会话里读全过或刚写过的文件，之后被别的途径改过就拒绝，要重新读全；主会话和子代理各算各的；拒绝覆盖远端 PDF 与 `.ipynb` |
 | Bash | 前台单机简单命令，支持 `cd /ssh/<别名>/<目录> && <命令>` 或受限静态查看 `ls`、`head`、`tail`；工作目录不跨调用保留，复杂命令和后台任务请用 `exec` |
-| Monitor | 实时流式跟踪远端日志 `tail -F /ssh/<别名>/...` 或单机目录下的命令和 `while`/`until` 轮询；经 `monitor_open` 私有套接字通道逐行打码返回，停止或超时时按独立进程组停掉远端进程 |
+| Monitor | 实时流式跟踪远端日志 `tail -F /ssh/<别名>/...` 或单机目录下的命令和 `while`/`until` 轮询，后面可以接管道过滤；经 `monitor_open` 私有套接字通道逐行打码返回，停止或超时时按独立进程组停掉远端进程 |
 
 对话记录里显示的就是 Edit、Write 和改动内容，行号从 1 数起，不是文件里的真实行号。确认框里写入显示的是 `remote-ssh` 的 `file_write`，远端 Bash 依次过内置 Bash 与 `exec` 权限，远端 Monitor 先对原命令过内置权限检查再申请 `monitor_open`。
 

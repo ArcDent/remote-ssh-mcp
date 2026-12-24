@@ -302,13 +302,15 @@ export const register: Register = (on, options) => {
     return { ...r, blocks: [...r.blocks, { name: 'remoteHosts', text: [
       '~/.ssh/config 里的主机由 remote-ssh 连接，不要在本机 Bash 里直接跑 ssh、scp、rsync。',
       has('file_write') && '- 读写文件用 Read、Edit、Write，路径写 /ssh/<别名>/<绝对路径>，要 root 权限写 /ssh-sudo/<别名>/<绝对路径>；覆盖和修改前会自动备份到 ~/ops-backups/ 并保留权限，含 <redacted> 打码的文件可直接用 Edit 局部修改。Read 支持文本、图片、PDF 和 .ipynb。图片和 PDF 只能用登录用户读取，PDF 和 .ipynb 只读。' + (showFileWrite ? '只有要带 after 或追加时才直接调 file_write。' : ''),
-      has('monitor_open') && '- 实时盯远端日志或条件轮询用 Monitor，必须以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <单条命令或简单 while/until 轮询> 开头；/ssh/ 和 /ssh-sudo/ 是虚拟路径而非本机挂载目录，写进多行脚本或循环体不会走远端。',
+      has('monitor_open') && (has('exec')
+        ? '- 等日志出现某一行、几分钟内能等到的，用一条 exec 把触发、等待、取结果做完，timeout 设够，不用 Monitor。要长时间盯着、每条新日志都要马上处理时才用 Monitor'
+        : '- 实时盯远端日志或条件轮询用 Monitor') + "，必须以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <单条命令或简单 while/until 轮询> 开头，要过滤就直接在后面接管道，如 2>&1 | grep -E 'ERROR|^tail:'；/ssh/ 和 /ssh-sudo/ 是虚拟路径而非本机挂载目录，写进多行脚本或循环体不会走远端。",
       has('pipe') && '- 传本机文件到主机，或在主机之间搬数据：pipe。',
       has('reboot') && '- 重启主机，包括进 BIOS：reboot。',
       has('firewall') && '- 看、改防火墙：firewall。',
       has('ssh_port') && '- 换 SSH 端口：ssh_port。',
       has('xui_api') && '- 调 x-ui、3x-ui 面板接口：xui_api。',
-      has('exec') && '- 远端命令和搜索优先用 exec。复杂脚本、并发 cmds、多主机、长超时、conn、pswd、PowerShell、redact:false 一律用 exec。简单单机前台命令也能在 Bash 写 cd /ssh/<别名>/<目录> && <命令>，工作目录仅对本次有效。',
+      has('exec') && '- 远端命令和搜索优先用 exec，直接调用，不用先搜索工具。复杂脚本、并发 cmds、多主机、长超时、conn、pswd、PowerShell、redact:false 一律用 exec。简单单机前台命令也能在 Bash 写 cd /ssh/<别名>/<目录> && <命令>，工作目录仅对本次有效。',
       '没读全的已有文件不能用 Write 整份覆盖。',
     ].filter(Boolean).join('\n') }] }
   }).catch(($, e, next) => next(e))
