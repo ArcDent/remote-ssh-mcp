@@ -1,11 +1,11 @@
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import type { CallToolResult, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
+import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { z } from "zod";
 import { assertHost } from "../hosts.js";
-import { DEFAULT_MAX_CHARS, formatResult } from "../output.js";
+import { DEFAULT_MAX_CHARS } from "../output.js";
 import {
   clampTimeout, type Conn, connArgs, hitRemoteTimeout, KILL_GRACE_S, MAX_TIMEOUT_S, probeHost, remoteTimeoutWrap, runSsh, shQuote,
   SUDO_BAD_PW, SUDO_NEED_PW, SUDO_SOME_NOPASSWD, sudoWrap, type SshResult,
@@ -58,7 +58,6 @@ interface RunOptions {
   stdin?: string | Readable;
   /** 不收集标准输出，边读边写进这里（见 runSsh）。 */
   stdout?: Writable;
-  maxChars?: number;
   /** 这次工具调用的请求上下文，里面有进度 token 和取消信号。 */
   extra?: ToolExtra;
   /** 代替 `extra` 里的取消信号。 */
@@ -163,18 +162,9 @@ export function handleSudoMarkers(
 }
 
 /**
- * 校验主机，经 ssh 运行并格式化结果。工具处理函数抛出的错误由 MCP SDK 转成 isError 结果，所以各
- * 工具都不用自己 try/catch。
- */
-export async function run(host: string, remoteCmd: string, o: RunOptions = {}): Promise<CallToolResult> {
-  assertHost(host);
-  return formatResult(await runRaw(host, remoteCmd, o), o.maxChars);
-}
-
-/**
- * 经 ssh 运行，不格式化结果；只有主机未知、sudo 和 pswd 组合不对、conn 不对或 sudo 密码文件不对时才抛错。主机有
- * GNU `timeout` 时，到点由主机自己停掉命令，本机 ssh 客户端再多给一段宽限，这样命令在主机上就结束了，不会在 ssh 被杀后
- * 继续运行。带 sudo 时 `timeout` 包在 sudo 里面，以 root 身份停掉命令。
+ * 经 ssh 运行，不格式化结果。只有主机未知、sudo 和 pswd 组合不对、conn 不对或 sudo 密码文件不对时才抛错；抛出的错误由
+ * MCP SDK 转成 isError 结果，各工具不用自己 try/catch。主机有 GNU `timeout` 时，到点由主机自己停掉命令，本机 ssh 客户端
+ * 再多给一段宽限，这样命令在主机上就结束了，不会在 ssh 被杀后继续运行。带 sudo 时 `timeout` 包在 sudo 里面，以 root 身份停掉命令。
  */
 export async function runRaw(host: string, remoteCmd: string, o: RunOptions = {}): Promise<SshResult> {
   assertHost(host);
