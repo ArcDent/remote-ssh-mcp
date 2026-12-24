@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { connArg, hostArg, maxCharsArg, run, sh, shQuote, sudoArgs, type ToolFilter } from "./common.js";
+import { formatResult } from "../output.js";
+import { connArg, hostArg, maxCharsArg, runRaw, sh, shQuote, sudoArgs, type ToolFilter } from "./common.js";
 
 /** x-ui 和 3x-ui 放面板库的位置，按顺序用第一个存在的。 */
 const XUI_DBS = ["/etc/x-ui/x-ui.db", "/opt/3x-ui/db/x-ui.db"];
@@ -25,6 +26,21 @@ B=\${B%/}; case "$B" in ''|/*) ;; *) B="/$B";; esac
 U="$S://$L:$P$B"`;
 }
 
+export function xuiRequest(method: string, path: string, body?: string): string {
+  const data = body !== undefined ? ` -H 'Content-Type: application/json' --data-binary @-` : "";
+  // 令牌不能进进程参数，旧版 curl 只支持用 -K 从文件读请求头。
+  return `
+o=$(mktemp) || exit 1
+trap 'rm -f "$o" "$h"' EXIT
+h=$(mktemp) || exit 1
+printf 'header = "Authorization: Bearer %s"\\n' "$T" > "$h" || exit 1
+code=$(curl -sS -k --max-time 20 -o "$o" -w '%{http_code}' -X ${method} -K "$h"${data} "$U/"${shQuote(path.replace(/^\/+/, ""))})
+rc=$?
+cat "$o"
+[ "$rc" -eq 0 ] || { printf 'curl 退出码 %s，响应可能不完整\\n' "$rc" >&2; exit "$rc"; }
+case "$code" in 2*) ;; *) echo "http=$code" >&2; exit 22;; esac`;
+}
+
 export function registerNet(server: McpServer, on: ToolFilter): void {
   if (on("xui_api")) server.registerTool(
     "xui_api",
@@ -42,15 +58,9 @@ export function registerNet(server: McpServer, on: ToolFilter): void {
         conn: connArg,
       },
     },
-    ({ host, path, method, body, max_chars, sudo, pswd, conn }, extra) => {
-      const data = body !== undefined ? ` -H 'Content-Type: application/json' --data-binary @-` : "";
-      // 响应体原样输出到标准输出，这样 JSON 会被压成一行；状态码不是 2xx 时报在标准错误里。
-      const script = `${xuiBase()}
-o=$(mktemp); trap 'rm -f "$o"' EXIT
-code=$(curl -sS -k --max-time 20 -o "$o" -w '%{http_code}' -X ${method} -H "Authorization: Bearer $T"${data} "$U/"${shQuote(path.replace(/^\/+/, ""))})
-cat "$o"
-case "$code" in 2*) ;; *) echo "http=$code" >&2; exit 22;; esac`;
-      return run(host, sh(script), { stdin: body, maxChars: max_chars, extra, sudo, pswd, conn });
+    async ({ host, path, method, body, max_chars, sudo, pswd, conn }, extra) => {
+      const r = await runRaw(host, sh(xuiBase() + xuiRequest(method, path, body)), { stdin: body, extra, sudo, pswd, conn });
+      return { ...formatResult(r, max_chars), isError: r.code !== 0 };
     },
   );
 }

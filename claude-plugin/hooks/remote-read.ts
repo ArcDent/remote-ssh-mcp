@@ -277,9 +277,14 @@ PY`, MAX_DOCUMENT)
 }
 
 function textCommand(p: string, start: number, limit: number) {
+  // 先算摘要再读正文，文件在两步之间变化时，旧摘要会让覆盖被拒绝。
   // C 语言环境下 awk 按字节计数，NR 也包含末尾没有换行的那一行。文件以换行结尾时多算一个空行，和内置 Read 一样。
   return `: < ${p} || exit 1
 if od -An -v -N 8192 -t u1 < ${p} | grep -qw 0; then echo binary; else
+if command -v sha256sum >/dev/null; then
+  sha=$(sha256sum < ${p}) || exit 1
+  echo "\${sha%% *}"
+fi
 LC_ALL=C awk -v start=${quote(String(start))} -v limit=${quote(String(limit))} -v nl="$(tail -c 1 < ${p} | od -An -t u1)" '
   NR >= start && NR < start + limit && !cut {
     if (bytes + length($0) > ${MAX_TEXT}) cut = 1
@@ -304,7 +309,7 @@ function textFrame(lines: string[]) {
   return { lines, totalLines, cut: !!head[3] || end >= 0 || lines.length !== count }
 }
 
-export async function readRemote($: EngineInterface, e: Read, at: Address): Promise<Answer> {
+export async function readRemote($: EngineInterface, e: Read, at: Address): Promise<Answer & { sha?: string }> {
   if (/\.pdf$/i.test(at.path)) return pdf($, e, at)
   if (/\.ipynb$/i.test(at.path)) return notebook($, e, at)
   if (/\.(png|jpe?g|gif|webp)$/i.test(at.path)) return image($, at)
@@ -312,6 +317,7 @@ export async function readRemote($: EngineInterface, e: Read, at: Address): Prom
   const r = await execRead($, at, textCommand(quote(at.path), start, e.limit ?? 2000))
   if (!r.lines) return r
   if (r.lines[0] === 'binary') return { deny: '这是二进制文件，用 exec 处理。' }
+  const sha = /^[0-9a-f]{64}$/.test(r.lines[0] ?? '') ? r.lines.shift() : undefined
   const frame = textFrame(r.lines)
   if (!frame) return { deny: `读不到 ${label}。${r.out}` }
   const { lines, totalLines } = frame
@@ -323,7 +329,7 @@ export async function readRemote($: EngineInterface, e: Read, at: Address): Prom
   if (end >= 0) lines.length = end
   const cut = end >= 0 || frame.cut
   if (cut && !lines.length) return { deny: `${label} 第 ${start} 行超过 95 KB，用 exec 取其中一段。` }
-  return { result: { type: 'text', file: {
+  return { sha, result: { type: 'text', file: {
     filePath: e.file_path, content: lines.join('\n'), numLines: lines.length, startLine: start, totalLines,
     ...(cut ? { truncatedByTokenCap: true } : {}),
   } } }

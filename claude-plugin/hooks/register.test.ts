@@ -2,6 +2,7 @@ import type { On, ToolCallResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
 const target = 'mcp__remote-ssh__file_write'
+const busy = '同一文件正在写入，请等写入完成后重新用 Read 读全再改。'
 const edit = { tool: 'Edit', file_path: '/ssh-sudo/web/a', old_string: 'x', new_string: 'y' } as const
 const read = { tool: 'Read', tool_use_id: 'read', file_path: '/ssh/web/a' } as const
 const reply = (text: string) => ({ value: { content: [{ type: 'text' as const, text }], isError: false } })
@@ -69,12 +70,88 @@ test('Write 只有在读全或成功写入后才覆盖，sudo 和普通路径共
   expect(await write()).toEqual(args)
   expect(await write('/./a//.')).toEqual({ ...args, path: '/./a//.' })
   expect(await write('/tmp/../a')).toEqual({ ...args, path: '/tmp/../a', mode: 'create' })
+  await $.tool.run({ ...args, tool: target, tool_use_id: 'empty-conn', conn: {} })
+  expect(await write()).toEqual({ ...args, mode: 'create' })
   await $.tool.run({ ...args, tool: target, tool_use_id: 'append', path: '/b', mode: 'append' })
   expect(await write('/b')).toEqual({ ...args, path: '/b', mode: 'create' })
   await $.tool.run({ ...args, tool: target, tool_use_id: 'write', path: '/b' })
-  expect(await write('/b')).toEqual({ ...args, path: '/b' })
+  expect(await write('/b')).toEqual({ ...args, path: '/b', expect_sha: '2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6' })
   await $.session.end({ reason: 'clear', sessionId: 's', resume: { id: 's' } } as never)
   expect(await write('/b')).toEqual({ ...args, path: '/b', mode: 'create' })
+})
+
+test('Write 先核对 Read 的远端摘要，再核对刚写入的内容，外部修改后拒绝并撤销资格', async ($, on) => {
+  const sha = 'a'.repeat(64), changed = '/a 读过以后又被改了，没有写入；请重新读取再改。'
+  const write = { tool: 'Write', file_path: read.file_path, content: '先写\n', agentId: 'sub' } as const
+  let current = sha
+  const checks: unknown[] = []
+  on('mcp.call', () => reply(`exit=0\n${sha}\n1 1\nold`))
+  on('agent.call', async (_, e) => ({ value: await $.tool.call({ ...e.input, tool: target, agentId: e.agentId }) }))
+  on('tool.check', { tool: target }, () => ({ decision: 'allow' }))
+  on('tool.run', { tool: target }, (_, e) => {
+    checks.push(e.expect_sha)
+    if (e.mode === 'create') return { deny: '只允许新建' }
+    if (e.expect_sha !== current) return { result: '', isError: true, text: changed }
+    return { result: 'exit=0' }
+  })
+  await $.tool.run({ ...read, agentId: write.agentId })
+  expect((await $.tool.call(write)).result).toMatchObject({ type: 'update' })
+  current = '3aac471f705cee63f9fc4448bcbbb48c8a599db8313965c9444fb5574824f6a7'
+  expect((await $.tool.call({ ...write, content: 'c' })).result).toMatchObject({ type: 'update' })
+  current = 'b'.repeat(64)
+  expect((await $.tool.call(write)).deny).toBe(changed)
+  expect((await $.tool.call(write)).deny).toBe('只允许新建')
+  expect(checks.slice(2)).toEqual(['2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6', undefined])
+})
+
+test('没有 sha256sum 时读全后仍可连续覆盖，不要求远端核对摘要', async ($, on) => {
+  const calls = fileWrite(on)
+  on('mcp.call', () => reply('exit=0\n1 1\nold'))
+  on('tool.run', { tool: target }, () => ({ result: 'exit=0' }))
+  await $.tool.run(read)
+  await $.tool.run({ tool: target, tool_use_id: 'first', host: 'web', path: '/a', content: 'new' })
+  await $.tool.call({ tool: 'Write', file_path: read.file_path, content: 'again' })
+  expect(calls.pop()).toEqual({ tool: target, input: { host: 'web', path: '/a', content: 'again' } })
+})
+
+test('主会话和子代理只用各自的读取和写入资格，写入撤销所有旧资格，after 不授予新资格', async ($, on) => {
+  const calls = fileWrite(on), args = { host: 'web', path: '/a', content: 'c' }
+  on('mcp.call', () => reply('exit=0\n1 1\nold'))
+  on('tool.run', { tool: target }, () => ({ result: 'exit=0' }))
+  const mode = async (agentId?: string) => {
+    await $.tool.call({ tool: 'Write', file_path: read.file_path, content: 'c', agentId })
+    return (calls.pop() as { input: { mode?: string } }).input.mode
+  }
+  await $.tool.run({ ...read, agentId: 'sub' })
+  expect(await mode()).toBe('create')
+  await $.tool.run(read)
+  expect(await mode()).toBe(undefined)
+  expect(await mode('sub')).toBe(undefined)
+  await $.tool.run({ ...args, tool: target, tool_use_id: 'sub', agentId: 'sub' })
+  expect(await mode()).toBe('create')
+  expect(await mode('sub')).toBe(undefined)
+  await $.tool.run({ ...args, tool: target, tool_use_id: 'main', after: 'true' })
+  expect(await mode('sub')).toBe('create')
+  expect(await mode()).toBe('create')
+})
+
+test('两个代理同时读全同一个文件，各自都能覆盖', async ($, on) => {
+  const calls = fileWrite(on)
+  let resume!: () => void, started!: () => void, n = 0
+  const wait = new Promise<void>(resolve => { resume = resolve }), entered = new Promise<void>(resolve => { started = resolve })
+  on('mcp.call', async () => {
+    if (++n === 1) { started(); await wait }
+    return reply('exit=0\n1 1\na')
+  })
+  const slow = $.tool.run(read)
+  await entered
+  await $.tool.run({ ...read, tool_use_id: 'sub', agentId: 'sub' })
+  resume()
+  await slow
+  for (const agentId of [undefined, 'sub']) {
+    await $.tool.call({ tool: 'Write', file_path: read.file_path, content: 'a', agentId })
+    expect((calls.pop() as { input: { mode?: string } }).input.mode).toBe(undefined)
+  }
 })
 
 test('图片按内容认类型，内容不是图片就拒绝', async ($, on) => {
@@ -328,13 +405,8 @@ test('Edit、追加写和独立写入会使等候授权的覆写失效，显式 
     }
     resume()
     const r = await slow
-    if (action === 'conn') {
-      expect(r.result).toMatchObject({ type: 'update' })
-      expect(runs).toEqual(['conn', 'old'])
-    } else {
-      expect(r.deny).toContain('写入等待确认期间文件读取状态已变化')
-      expect(runs).toEqual(action === 'overwrite' ? [] : [action === 'after' || action === 'same' ? 'independent' : action])
-    }
+    expect(r.deny).toContain('写入等待确认期间文件读取状态已变化')
+    expect(runs).toEqual(action === 'overwrite' ? [] : [action === 'after' || action === 'same' ? 'independent' : action])
     runs.length = 0
   }
 })
@@ -412,21 +484,17 @@ test('等待的 Write 已过期时，带 after 或 pswd 的独立写入仍按自
   expect(runs).toEqual(['after', 'pswd'])
 })
 
-test('Edit 未落盘时读到旧内容，等它完成后获批的 Write 也只能新建', async ($, on) => {
+test('Edit 未落盘时拒绝其他 Edit 和 Write，期间读到旧内容的 Write 事后也只能新建', async ($, on) => {
   const write = { tool: 'Write', file_path: read.file_path, content: '旧内容上的修改' } as const
-  let editing!: () => void, finishEdit!: () => void, waiting!: () => void, approve!: () => void
+  let editing!: () => void, finishEdit!: () => void
   const entered = new Promise<void>(resolve => { editing = resolve })
   const disk = new Promise<void>(resolve => { finishEdit = resolve })
-  const requested = new Promise<void>(resolve => { waiting = resolve })
-  const permission = new Promise<void>(resolve => { approve = resolve })
   let content = 'x'
   const modes: unknown[] = []
   on('mcp.call', () => reply(`exit=0\n1 1\n${content}`))
   on('agent.call', async (_, e) => {
     if (e.input.edits) return { value: await $.tool.run({ ...e.input, tool: target, tool_use_id: 'edit' }) }
     modes.push(e.input.mode)
-    waiting()
-    await permission
     return { value: await $.tool.run({ ...e.input, tool: target, tool_use_id: 'write' }) }
   })
   on('tool.run', { tool: target }, async (_, e) => {
@@ -442,15 +510,13 @@ test('Edit 未落盘时读到旧内容，等它完成后获批的 Write 也只�
   const change = $.tool.call(edit)
   await entered
   expect((await $.tool.run(read)).result).toMatchObject({ file: { content: 'x' } })
-  const stale = $.tool.call(write)
-  await requested
+  expect((await $.tool.call(write)).deny).toBe(busy)
+  expect((await $.tool.call({ ...edit, agentId: 'sub' })).deny).toBe(busy)
   finishEdit()
   await change
-  approve()
-  expect((await stale).deny).toBe('文件已存在')
+  expect((await $.tool.call(write)).deny).toBe('文件已存在')
   expect(content).toBe('y')
-  await $.tool.call(write)
-  expect(modes).toEqual(['create', 'create'])
+  expect(modes).toEqual(['create'])
   await $.tool.run(read)
   expect((await $.tool.call(write)).result).toMatchObject({ type: 'update' })
 })
@@ -495,7 +561,7 @@ test('独立 file_write 还没落盘时，换用等价路径读全也不能让 W
   }
 })
 
-test('两个写入重叠时，一个失败不解除另一个的保护，后返回的旧 Read 也不能放行', async ($, on) => {
+test('写入期间拒绝 Edit、追加和独立写入，拒绝后仍拦截，晚到的旧 Read 也不能放行', async ($, on) => {
   const calls = fileWrite(on)
   const args = { tool: target, host: 'web', path: '/a', content: 'new' } as const
   let writing!: () => void, finish!: () => void, reading!: () => void, complete!: () => void
@@ -509,7 +575,7 @@ test('两个写入重叠时，一个失败不解除另一个的保护，后返�
     return reply('exit=0\n1 1\nold')
   })
   on('tool.run', { tool: target }, async (_, e) => {
-    if (e.tool_use_id === 'failed') return { isError: true, result: '', text: '失败' }
+    if (e.tool_use_id !== 'first') return { isError: true, result: '', text: '不应执行' }
     writing()
     await disk
     return { result: 'exit=0' }
@@ -520,9 +586,13 @@ test('两个写入重叠时，一个失败不解除另一个的保护，后返�
   }
   const first = $.tool.run({ ...args, tool_use_id: 'first' })
   await entered
-  await $.tool.run({ ...args, tool_use_id: 'failed' })
+  expect((await $.tool.call(edit)).deny).toBe(busy)
+  expect((await $.tool.call({ ...args, mode: 'append' })).deny).toBe(busy)
+  expect((await $.tool.run({ ...args, tool_use_id: 'independent', agentId: 'sub' })).deny).toBe(busy)
+  expect((await $.tool.run({ ...args, tool_use_id: 'append', mode: 'append' })).deny).toBe(busy)
   await $.tool.run(read)
-  await assertCreate()
+  expect((await $.tool.call(edit)).deny).toBe(busy)
+  expect(calls).toEqual([])
   slow = true
   const stale = $.tool.run({ ...read, tool_use_id: 'stale' })
   await started

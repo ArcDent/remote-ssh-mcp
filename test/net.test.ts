@@ -1,9 +1,13 @@
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { xuiBase } from "../src/tools/net.js";
+import { xuiBase, xuiRequest } from "../src/tools/net.js";
 
 const hasSqlite = spawnSync("sqlite3", ["-version"]).status === 0;
 
@@ -11,7 +15,7 @@ describe.skipIf(!hasSqlite)("xuiBase 找面板库", () => {
   // 在本机 sh 上跑，库和令牌都放临时目录；脚本最后打印算出的面板地址。
   const dir = mkdtempSync(join(tmpdir(), "ssh-mcp-xui-"));
   const token = join(dir, "token");
-  writeFileSync(token, "t\n");
+  writeFileSync(token, "test-xui-token\n");
   const first = join(dir, "a.db");
   const second = join(dir, "b.db");
 
@@ -58,5 +62,35 @@ describe.skipIf(!hasSqlite)("xuiBase 找面板库", () => {
     expect(r.status).not.toBe(0);
     expect(r.stdout).toBe("");
     expect(r.stderr).not.toBe("");
+  });
+
+  it.each([
+    { status: 200, length: 10, code: 18, error: "curl 退出码 18，响应可能不完整" },
+    { status: 403, length: 4, code: 22, error: "http=403" },
+  ])("xui_api 令牌不进 curl 参数，收到 $status 和 4 字节正文时报告 $error", async ({ status, length, code, error }) => {
+    let auth: string | undefined, mode: number | undefined;
+    let args: string[] = [];
+    const server = createServer((req, res) => {
+      auth = req.headers.authorization;
+      args = readFileSync(join(dir, "args"), "utf8").trimEnd().split("\n");
+      mode = statSync(args[args.indexOf("-K") + 1], { throwIfNoEntry: false })?.mode;
+      res.writeHead(status, { "Content-Length": length, Connection: "close" }).end("part");
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const db = join(dir, `${status}.db`);
+      makeDb(db, { webPort: String((server.address() as AddressInfo).port) });
+      // 只记录传给 curl 的参数，请求仍由本机 curl 发出。
+      const script = `curl() { printf '%s\\n' "$@" > args; command curl "$@"; }\n` + xuiBase([db], token) + xuiRequest("GET", "test");
+      await expect(promisify(execFile)("/bin/sh", ["-c", script], { cwd: dir })).rejects.toMatchObject({
+        code, stdout: "part", stderr: expect.stringContaining(error),
+      });
+      expect(auth).toBe("Bearer test-xui-token");
+      expect(args.join(" ")).not.toContain("test-xui-token");
+      expect(mode! & 0o777).toBe(0o600);
+      for (const opt of ["-K", "-o"]) expect(existsSync(args[args.indexOf(opt) + 1])).toBe(false);
+    } finally {
+      server.close();
+    }
   });
 });

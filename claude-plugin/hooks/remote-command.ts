@@ -8,9 +8,11 @@ type Route = { kind: 'local' } | { kind: 'deny', reason: string }
 const local = { kind: 'local' } as const
 const invalid = { kind: 'deny', reason: '远端命令只支持单台主机、单个静态路径和单行简单命令，复杂命令请用 exec。' } as const
 const follow = { kind: 'deny', reason: '远端 tail 持续跟踪请改用 Monitor。' } as const
+const unsupported = { kind: 'deny', reason: '/ssh/ 和 /ssh-sudo/ 是虚拟路径，不是本机挂载目录。远端 Monitor 只能以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <命令或简单 while/until 轮询> 开头，复杂脚本请改用 exec。' } as const
 const virtualPrefix = /(?:^|[\s'"=:])\/ssh(?:-sudo)?\//
 const countArg = /^[+-]?\d+[kKMGT]?$/
 const followLong = /^--(?:f|fo|fol|foll|follo|follow)(?:=.*)?$/
+const tailStart = /^(?:env[ \t]+(?:[A-Za-z_]\w*=[\w.,:+%@/-]*[ \t]+)+)?(?:\/(?:[\w.-]+\/)*)?(tail)[ \t]+/
 
 // 统一解析 GNU tail 的静态与跟踪选项：支持组合短选项（-fn 2、-Fn0、-Fc 50）、旧式语法（-10cf、-cf）和长选项缩写。
 function inspectTail(args: string[], withFiles: boolean) {
@@ -103,8 +105,9 @@ function inDirectory(args: string, monitor: boolean): Route {
     const loop = /^(?:while|until)\s+([^;]+);\s*do\s+([^;]+);\s*sleep\s+\d+(?:\.\d+)?\s*;\s*done$/.exec(rest)
     if (!loop || !simple(loop[1]!.trim()) || !simple(loop[2]!.trim())) return invalid
   } else if (!simple(rest)) return invalid
-  if (/^tail\s/.test(rest)) {
-    const tail = inspectTail(words(rest).slice(1), true)
+  const start = tailStart.exec(rest)
+  if (start) {
+    const tail = inspectTail(words(rest.slice(start[0].length)), true)
     if (tail.tracking) {
       if (!tail.valid) return invalid
       if (!monitor) return follow
@@ -180,7 +183,7 @@ function monitorUsesVirtualPath(command: string) {
     const code = beforeComment(line).replace(/'[^']*'|"(?:[^"\\]|\\.)*"|((?:^|[;&|]|\b(?:do|while|until))\s*(?:echo|printf)\s+(?:[^;&|<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")*)/g,
       (text, printed) => printed ? text.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g,
         quoted => quoted.startsWith("'") || !/[$`]/.test(quoted.replace(/\\./g, '')) ? '' : quoted) : text)
-    if (/(?:^|[\s'"=:])\/ssh(?:-sudo)?\/[A-Za-z0-9][A-Za-z0-9_.-]*\//.test(code)) return true
+    if (/(?:^|[\s'"=:<>])\/ssh(?:-sudo)?\/[A-Za-z0-9][A-Za-z0-9_.-]*\//.test(code)) return true
     heredocs = [...code.matchAll(/'[^']*'|"(?:[^"\\]|\\.)*"|<<-?[ \t]*(?:'([^']+)'|"([^"]+)"|([^\s'"<>;&|]+))/g)]
       .flatMap(m => m[1] ?? m[2] ?? m[3] ?? [])
   }
@@ -188,13 +191,15 @@ function monitorUsesVirtualPath(command: string) {
 }
 
 function parse(command: string, monitor: boolean): Route {
-  const start = /^\s*(cd|ls|head|tail)[ \t]+/.exec(command)
+  if (monitor) command = command.replace(/^(?:\s*#[^\n]*\n)+/, '')
+  // 续行只用来识别虚拟路径，下面仍按原命令拒绝多行写法。
+  const line = (monitor ? command.replace(/\\\r?\n/g, '') : command).trimStart()
+  const start = /^(cd|ls|head)[ \t]+/.exec(line) ?? tailStart.exec(line)
   if (!start || (monitor && !['cd', 'tail'].includes(start[1]!))) {
-    if (monitor && monitorUsesVirtualPath(command)) return { kind: 'deny', reason: '/ssh/ 和 /ssh-sudo/ 是虚拟路径，不是本机挂载目录。远端 Monitor 只能以 tail -F /ssh/<别名>/<路径> 或 cd /ssh/<别名>/<目录> && <命令或简单 while/until 轮询> 开头，复杂脚本请改用 exec。' }
-    return local
+    return monitor && monitorUsesVirtualPath(line) ? unsupported : local
   }
   const tool = start[1]!
-  let args = beforeComment(command.slice(start[0].length))
+  let args = beforeComment(line.slice(start[0].length))
   // 只认命令开头的路径参数，不扫描本机脚本、heredoc 或其他命令的内容。
   if (tool === 'cd') {
     args = args.replace(/^--[ \t]+(?=['"]?\/ssh(?:-sudo)?\/)/, '')
@@ -202,11 +207,11 @@ function parse(command: string, monitor: boolean): Route {
     if (!/^['"]?\/ssh(?:-sudo)?\//.test(args)) return local
   }
   const path = /^(?:(?:[^\s'"|;&<>]|'[^'\r\n]*'|"[^"\r\n]*")+[ \t]+)*?(?=['"]?\/ssh(?:-sudo)?\/)/.exec(args)
-  if (!path) return local
+  if (!path) return monitor && /<[ \t]*['"]?\/ssh(?:-sudo)?\//.test(args) ? unsupported : local
   if (monitor && !/[\r\n\0]/.test(command) && monitorHasPipe(args)) {
     return { kind: 'deny', reason: '远端 Monitor 不支持管道，请去掉 | 后直接监控原文件，例如 tail -F /ssh/<别名>/<路径>；需要复杂过滤请改用 exec。' }
   }
-  if (/[\r\n\0]/.test(command) || /[|<>`]|\$\(/.test(args)) return invalid
+  if (/[\r\n\0]/.test(command) || /[|<>`]|\$\(/.test(args) || virtualPrefix.test(start[0])) return invalid
   if (tool === 'cd') return inDirectory(args, monitor)
   const at = location(args.slice(path[0].length).trimEnd())
   if (!at || /[;&]/.test(args)) return invalid
@@ -221,7 +226,7 @@ function parse(command: string, monitor: boolean): Route {
   } else if (!viewOptions(tool, flags)) {
     return invalid
   }
-  return { kind: 'remote', host: at.host, sudo: at.sudo, cmd: [tool, ...flags, at.path].join(' ') }
+  return { kind: 'remote', host: at.host, sudo: at.sudo, cmd: [start[0].trimEnd(), ...flags, at.path].join(' ') }
 }
 
 export const parseBashRemote = (command: string) => parse(command, false)

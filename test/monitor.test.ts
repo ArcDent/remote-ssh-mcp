@@ -26,10 +26,6 @@ const spawn = vi.fn((_cmd: string, _args: string[]) => {
   return child;
 });
 vi.mock("node:child_process", () => ({ spawn: (cmd: string, args: string[]) => spawn(cmd, args) }));
-vi.mock(import("node:fs"), async (original) => {
-  const fs = await original();
-  return { ...fs, mkdtempSync: vi.fn(fs.mkdtempSync) };
-});
 vi.mock("../src/hosts.js", () => ({
   assertHost(host: string) {
     if (host !== "box") throw new Error("未知主机");
@@ -40,7 +36,6 @@ vi.mock(import("../src/ssh.js"), async (original) => ({ ...await original(), pro
 const linux = { os: "Linux", timeout: true, msys: false };
 beforeEach(() => {
   spawn.mockClear();
-  vi.mocked(mkdtempSync).mockClear();
   vi.mocked(probeHost).mockReset().mockResolvedValue(linux);
   vi.stubEnv("SSH_MCP_SUDO_PW_DIR", undefined);
   vi.stubEnv("SSH_MCP_HOST_SHELLS", undefined);
@@ -58,8 +53,8 @@ async function setup(timers = {}) {
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
   onTestFinished(() => client.close());
-  return async (args = {}, signal?: AbortSignal) => {
-    const r = await client.callTool({ name: "monitor_open", arguments: { host: "box", cmd: "uptime", ...args } }, undefined, { signal });
+  return async (args = {}) => {
+    const r = await client.callTool({ name: "monitor_open", arguments: { host: "box", cmd: "uptime", ...args } });
     return { error: r.isError, text: (r.content as { text: string }[])[0].text };
   };
 }
@@ -76,14 +71,19 @@ async function receive(args = {}, timers = {}) {
   return authenticate(await open(args, timers));
 }
 
-async function authenticate({ socket, token, dir }: Awaited<ReturnType<typeof open>>) {
+function attach({ socket, token, dir }: Awaited<ReturnType<typeof open>>) {
   const peer = connect(socket).setEncoding("utf8");
   let data = "";
   peer.on("data", (s) => { data += s; });
   const closed = once(peer, "close").then(() => data);
   peer.write(token + "\n");
-  await vi.waitFor(() => expect(spawn).toHaveReturned());
-  return { peer, dir, closed, child: spawn.mock.results[0].value as ReturnType<typeof spawn> };
+  return { peer, dir, closed };
+}
+
+async function authenticate(channel: Awaited<ReturnType<typeof open>>) {
+  const index = spawn.mock.calls.length, receiver = attach(channel);
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(index + 1));
+  return { ...receiver, child: spawn.mock.results[index].value as ReturnType<typeof spawn> };
 }
 
 it("先校验输入、别名、登录 shell 和危险命令，再探测主机", async () => {
@@ -99,35 +99,32 @@ it("先校验输入、别名、登录 shell 和危险命令，再探测主机", 
   expect(probeHost).not.toHaveBeenCalled();
 });
 
-it("探测失败或主机没有 timeout 时直接报错", async () => {
-  const call = await setup();
+it("认证后才探测，探测失败或主机没有 timeout 时把错误发给接收端再关闭", async () => {
   vi.mocked(probeHost).mockResolvedValueOnce({
     ...linux, failure: { code: 255, timedOut: false, stdout: "", stderr: "offline", timeoutS: 15 },
   }).mockResolvedValueOnce({ ...linux, timeout: false });
-  expect(await call()).toEqual({ error: true, text: expect.stringContaining("offline") });
-  expect(await call()).toEqual({ error: true, text: "这台主机没有 GNU timeout，断开后无法保证停掉远端监控进程。" });
+  const waiting = await open();
+  expect(probeHost).not.toHaveBeenCalled();
+  const error = await attach(waiting).closed;
+  expect(error).toContain("[stderr] exit=255");
+  expect(error).toContain("[stderr] offline");
+  expect(await attach(await open()).closed).toBe("[stderr] 这台主机没有 GNU timeout，断开后无法保证停掉远端监控进程。\n");
   expect(spawn).not.toHaveBeenCalled();
 });
 
-it.each(["取消请求", "关闭全部监控"])("探测期间%s，迟到的探测结果不会建立监听或占用名额", async (action) => {
-  const call = await setup();
-  const controller = new AbortController();
+it.each(["接收端断开", "关闭全部监控"])("探测期间%s，清理通道，迟到的探测结果不会启动命令", async (action) => {
   let finish!: (result: typeof linux) => void;
   vi.mocked(probeHost).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-  const result = call({}, controller.signal);
+  const { peer, dir, closed } = attach(await open());
   await vi.waitFor(() => expect(probeHost).toHaveBeenCalledOnce());
   const signal = vi.mocked(probeHost).mock.calls[0][2];
-  if (action === "取消请求") {
-    controller.abort();
-    await expect(result).rejects.toThrow();
-  } else {
-    closeAllMonitors();
-  }
+  if (action === "接收端断开") peer.destroy();
+  else closeAllMonitors();
+  await closed;
   await vi.waitFor(() => expect(signal?.aborted).toBe(true));
   finish(linux);
-  if (action === "关闭全部监控") expect(await result).toEqual({ error: true, text: expect.stringContaining("取消") });
   await delay(0);
-  expect(mkdtempSync).not.toHaveBeenCalled();
+  expect(existsSync(dir)).toBe(false);
   expect(spawn).not.toHaveBeenCalled();
 });
 
@@ -144,6 +141,7 @@ it("认证后只启动一次，实时打码，结束时按顺序写出末行、�
   const closed = once(peer, "close");
   await once(peer, "connect");
   peer.write(token.slice(0, 8));
+  expect(probeHost).not.toHaveBeenCalled();
   expect(spawn).not.toHaveBeenCalled();
   peer.write(token.slice(8) + "\n");
   await vi.waitFor(() => expect(spawn).toHaveReturned());
@@ -169,6 +167,7 @@ it("令牌错误、过长或没按时发完只拒绝当前连接，认证成功�
     const rejected = once(invalid, "close");
     invalid.write(input);
     await rejected;
+    expect(probeHost).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
   }
   const other = connect(socket).resume();
@@ -209,10 +208,10 @@ it("默认给确认框留出 5 分钟，等待期间不启动监控命令", asyn
   }
 });
 
-it("取消指令只接受完整、正确的令牌，立即释放目录和主机名额，不启动 ssh", async () => {
+it("等待确认只占全局 16 个名额，正确的取消指令释放目录和名额，不探测主机", async () => {
   const { socket, token, dir, tokenFile } = await open();
-  for (let i = 0; i < 3; i++) await open();
   const call = await setup();
+  for (let i = 0; i < 15; i++) expect((await call()).error).toBeFalsy();
   for (const bad of [token.slice(1), "g" + token.slice(1)]) {
     const peer = connect(socket).resume();
     const closed = once(peer, "close");
@@ -221,13 +220,14 @@ it("取消指令只接受完整、正确的令牌，立即释放目录和主机�
     expect(existsSync(tokenFile)).toBe(true);
     expect(existsSync(socket)).toBe(true);
   }
-  expect((await call()).text).toContain("4 个");
+  expect(await call()).toEqual({ error: true, text: "同时最多开启 16 个远端 Monitor 会话。" });
   const peer = connect(socket).resume();
   const closed = once(peer, "close");
   peer.write(`cancel ${token}\n`);
   await closed;
   expect(existsSync(dir)).toBe(false);
   expect((await call()).error).toBeFalsy();
+  expect(probeHost).not.toHaveBeenCalled();
   expect(spawn).not.toHaveBeenCalled();
 });
 
@@ -338,14 +338,17 @@ it("接收端断开时立即停止 ssh 并清理目录", async () => {
   expect(existsSync(dir)).toBe(false);
 });
 
-it("同主机第 5 个会话被拒绝，释放一个后可以重新开启", async () => {
+it("同主机第 5 个认证的接收端收到名额错误，释放一个后可以重新开启", async () => {
+  const waiting = await open();
   const { peer, dir } = await receive();
-  for (let i = 0; i < 3; i++) await open();
-  const call = await setup();
-  expect(await call()).toEqual({ error: true, text: expect.stringContaining("4 个") });
+  for (let i = 0; i < 3; i++) await receive();
+  expect(await attach(waiting).closed).toBe("[stderr] 同一台主机最多开启 4 个远端 Monitor 会话。\n");
+  expect(probeHost).toHaveBeenCalledTimes(4);
+  expect(spawn).toHaveBeenCalledTimes(4);
   peer.destroy();
   await vi.waitFor(() => expect(existsSync(dir)).toBe(false));
-  expect((await call()).error).toBeFalsy();
+  await receive();
+  expect(probeHost).toHaveBeenCalledTimes(5);
 });
 
 it("关闭全部监控时立即清理等待连接和正在运行的会话", async () => {

@@ -3,9 +3,10 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { cfCall, readToken, tokenNames } from "../src/tools/cloudflare.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { cfCall, readToken, registerCloudflare, tokenNames } from "../src/tools/cloudflare.js";
 
 /** 建一个令牌目录，每项是 [令牌名, 令牌, 权限]。 */
 function tokenDir(files: [string, string, number][]): string {
@@ -34,6 +35,23 @@ describe("令牌目录", () => {
   it("目录没设或为空时报错，写明要设 SSH_MCP_CF_TOKEN_DIR", () => {
     expect(() => readToken(undefined)).toThrow(/SSH_MCP_CF_TOKEN_DIR/);
     expect(() => readToken(tokenDir([]))).toThrow(/SSH_MCP_CF_TOKEN_DIR/);
+  });
+
+  it.each(["b", undefined])("启动时默认令牌为 %s，新增排在最前的令牌只在原先为空时生效", async (initial) => {
+    const dir = tokenDir(initial ? [[initial, "tok-b", 0o600]] : []);
+    vi.stubEnv("SSH_MCP_CF_TOKEN_DIR", dir);
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}"));
+    try {
+      const registerTool = vi.fn();
+      registerCloudflare({ registerTool } as unknown as McpServer, () => true);
+      writeFileSync(join(dir, "a"), "tok-a", { mode: 0o600 });
+      const call = registerTool.mock.calls[0][2];
+      await call({ path: "zones", method: "GET" }, {});
+      expect(fetch.mock.calls[0][1]?.headers).toEqual({ Authorization: `Bearer tok-${initial ?? "a"}` });
+    } finally {
+      fetch.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 });
 

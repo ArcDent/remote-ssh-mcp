@@ -12,7 +12,7 @@ import {
 } from "../src/ssh.js";
 
 // 给 probeHost、runSsh 用的 ssh 是假的；下面 shell 层面的测试仍用真的 spawnSync。假 ssh 依次输出 queue 里的
-// 内容（空了就用 stdout），把收到的标准输入记进 stdins；拿到 askpass 时连问两次密码，记下每次的输出。
+// 内容（空了就用 stdout），把收到的标准输入记进 stdins；指定私钥时先问口令，再连问两次密码。
 const fakeSsh = vi.hoisted(() => ({
   calls: [] as string[][],
   envs: [] as (NodeJS.ProcessEnv | undefined)[],
@@ -37,7 +37,9 @@ vi.mock("node:child_process", async (importOriginal) => {
       fakeSsh.envs.push(opts?.env);
       const askpass = opts?.env?.SSH_ASKPASS;
       if (askpass) {
-        for (let i = 0; i < 2; i++) fakeSsh.askpass.push(real.spawnSync(askpass, { env: opts.env, encoding: "utf8" }));
+        const prompts = ["Password:", "Password:"];
+        if (args.includes("-i")) prompts.unshift("Enter passphrase for key 'id':");
+        for (const prompt of prompts) fakeSsh.askpass.push(real.spawnSync(askpass, [prompt], { env: opts.env, encoding: "utf8" }));
       }
       const kill = vi.fn(() => true);
       fakeSsh.kills.push(kill);
@@ -326,9 +328,33 @@ describe("connArgs", () => {
     );
   });
 
+  it("多个 known_hosts 路径含空格时仍能核对主机密钥，指定私钥后逐个保留路径", () => {
+    const source = join(dir, "spaces-config"), file = join(dir, "my known hosts");
+    const global = join(dir, "global hosts");
+    writeFileSync(global, "");
+    writeFileSync(source, `Host t\n UserKnownHostsFile ${dir}/missing "${file}"\n GlobalKnownHostsFile "${global}" /dev/null\n`);
+    writeFileSync(file, `t ${readFileSync(`${key}.pub`, "utf8")}`);
+    const conn = connArgs("t", { hostname: "100.64.0.2", identity: key }, source);
+    expect(conn.args).toContain("HostKeyAlias=t");
+    expect(conn.identityConfig).toContain(`userknownhostsfile "${dir}/missing" "${file}"\n`);
+    expect(conn.identityConfig).toContain(`globalknownhostsfile "${global}" "/dev/null"\n`);
+    // 名字的前半段恰好也是个文件时，仍认完整的那个。
+    writeFileSync(join(dir, "my"), "");
+    expect(connArgs("t", { identity: key }, source).identityConfig).toContain(`userknownhostsfile "${dir}/missing" "${file}"\n`);
+  });
+
+  it("同时带私钥和密码时先试私钥，询问私钥口令不占用唯一一次密码", async () => {
+    fakeSsh.askpass.length = 0;
+    const conn = connArgs("t", { identity: key, password: "pw" }, config);
+    expect(conn.args).toContain("PreferredAuthentications=publickey,password,keyboard-interactive");
+    await runSsh("t", "true", { conn });
+    expect(fakeSsh.askpass.map((r) => [r.status, r.stdout])).toEqual([[1, ""], [0, "pw\n"], [1, ""]]);
+  });
+
   it("带密码时开 askpass 登录，只试一次，第一次连接记下主机密钥", () => {
     const { args, password } = connArgs("t", { password: "pw" }, config);
     expect(password).toBe("pw");
+    expect(args).toContain("PreferredAuthentications=password,keyboard-interactive");
     const line = args.join(" ");
     for (const part of ["BatchMode=no", "NumberOfPasswordPrompts=1", "StrictHostKeyChecking=accept-new"]) {
       expect(line).toContain(part);

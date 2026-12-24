@@ -38,7 +38,7 @@ export function planAliasPort(aliases: string[], port: number, configPath = DEFA
     const after = before.split(/(?=^[ \t]*(?:Host|Match)[ \t=])/im).map((block) => {
       const header = /^[ \t]*Host[ \t=]+([^#\r\n]+)/i.exec(block);
       if (!header) return block;
-      const names = header[1].trim().split(/\s+/).map((name) => name.replace(/^"(.*)"$/, "$1"));
+      const names = header[1].trim().split(/\s+/).map((name) => name.replace(/^(["'])(.*)\1$/, "$2"));
       if (!names.some((name) => aliases.includes(name))) return block;
       if (names.length !== 1) throw new Error(`Host ${names.join(" ")} 共用一段配置，请先把别名单独写一段。`);
       missing.delete(names[0]);

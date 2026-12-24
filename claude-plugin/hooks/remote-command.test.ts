@@ -88,6 +88,13 @@ test('远端 Monitor 的单管道给出具体指引，其他拒绝和本机路�
   expect(local).toBe(0)
 })
 
+test('Monitor 的 tail 从虚拟路径重定向读入时拒绝，不交给本机', () => {
+  for (const command of ['tail -f </ssh/web/log', '# 看日志\ntail -f < /ssh/web/log']) {
+    expect(parseMonitorRemote(command)).toMatchObject({ kind: 'deny', reason: expect.stringContaining('虚拟路径') })
+  }
+  expect(parseMonitorRemote('tail -f < /var/log/app')).toEqual({ kind: 'local' })
+})
+
 test('tail 的普通行数和 -- 后的文件名不触发跟踪', () => {
   for (const args of ['-100 app.log', '+100 app.log', '-- -100f', '-- -10cf', '-- --foll']) {
     const command = `cd /ssh/web/var/log && tail ${args}`
@@ -97,6 +104,30 @@ test('tail 的普通行数和 -- 后的文件名不触发跟踪', () => {
   }
   for (const parse of [parseBashRemote, parseMonitorRemote]) {
     expect(parse('tail -- -10cf /ssh/web/log').kind).toBe('deny')
+  }
+})
+
+test('绝对路径和 env 前缀后的 tail 也区分跟踪参数和文件名', () => {
+  for (const tail of ['/usr/bin/tail', 'env LC_ALL=C tail', 'env A=1 B=2 /bin/tail']) {
+    for (const [command, cmd] of [
+      [`cd /ssh/web/logs && ${tail} -F app.log`, `cd '/logs' && ${tail} -F app.log`],
+      [`${tail} -f /ssh/web/log`, `${tail} -f '/log'`],
+    ] as const) {
+      expect(parseBashRemote(command)).toEqual({ kind: 'deny', reason: '远端 tail 持续跟踪请改用 Monitor。' })
+      expect(parseMonitorRemote(command)).toMatchObject({ kind: 'remote', cmd })
+    }
+    expect(parseBashRemote(`cd /ssh/web/logs && ${tail} -- -F`).kind).toBe('remote')
+    expect(parseBashRemote(`${tail} -F /tmp/log`).kind).toBe('local')
+  }
+})
+
+test('Monitor 跳过开头的整行注释，续行拆开的远端路径不能在本机运行', () => {
+  const command = ' # 注释\n# /ssh/other/app\ntail -F /ssh/web/log'
+  expect(parseMonitorRemote(command)).toEqual({ kind: 'remote', host: 'web', sudo: false, cmd: "tail -F '/log'" })
+  expect(parseBashRemote(command).kind).toBe('local')
+  for (const path of ['/ss\\\nh/web/log', '/ssh/we\\\nb/log', '/ssh-sudo/\\\nweb/log']) {
+    expect(parseMonitorRemote(`tail -F ${path}`).kind).toBe('deny')
+    expect(parseMonitorRemote(`while :; do echo '${path}'; sleep 1; done`).kind).toBe('local')
   }
 })
 
@@ -135,6 +166,8 @@ test('Monitor 拒绝把虚拟路径当本机文件的循环或赋值，Bash 保�
   for (const command of [
     'last=0\nwhile :; do [ -f /ssh/web/log ]; done',
     'while true; do cat /ssh/web/log; sleep 1; done',
+    'while :; do wc -l </ssh/web/logs/log; sleep 1; done',
+    'while :; do cat /ssh/we\\\nb/log; sleep 1; done',
     'until [ -f /ssh-sudo/web/done ]; do sleep 1; done',
     'LOG=/ssh/web/var/log/app.log\nwhile :; do tail -n 1 "$LOG"; sleep 1; done',
     ` \n# /ssh/other/comment\n  while :; do cat "/ssh-sudo/a.b_1-c/log"; sleep 1; done`,

@@ -1,4 +1,4 @@
-# 推送 v 开头的 tag（如 v0.5.0）时：按 tag 写版本号，构建测试，发布到 npm，再建 GitHub Release
+# 先备齐 Release 草稿和附件，npm 发布成功后才让插件市场看到新版。
 # remote-files 插件跟着一起发：市场清单里的下载地址永远指向最新 Release 的 remote-files.zip，没打 tag 的改动不会到用户手里
 name: Release
 
@@ -47,10 +47,10 @@ jobs:
       - run: claude plugin validate --strict claude-plugin
       - run: claude plugin test claude-plugin
 
-      # 只装入库的文件，测试时生成的不带
+      # 只打包入库的非测试文件。
       - name: 打包插件
         working-directory: claude-plugin
-        run: git ls-files | zip ../remote-files.zip -@
+        run: git ls-files -- ':!*.test.ts' | zip ../remote-files.zip -@
 
       - uses: actions/upload-artifact@v7
         with:
@@ -59,9 +59,31 @@ jobs:
             *.tgz
             remote-files.zip
 
+  draft:
+    name: 准备 GitHub Release 草稿和附件
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+
+      - run: |
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft -q .isDraft); then
+            [ "$draft" = true ] || { echo 'Release 已公开，不覆盖附件。' >&2; exit 1; }
+            gh release upload "$GITHUB_REF_NAME" ./*.tgz remote-files.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./*.tgz remote-files.zip --draft --verify-tag --generate-notes
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
   npm:
     name: 发布到 npm
-    needs: build
+    needs: draft
     runs-on: ubuntu-latest
     permissions:
       id-token: write # npm 靠它认出这个流程。npm 那边登记的是本仓库的 release.yml，文件改名要重新登记
@@ -75,21 +97,30 @@ jobs:
         with:
           name: package
 
-      - run: npm publish ./*.tgz --access public
+      - run: |
+          pkg="@arcdent/remote-ssh-mcp@${GITHUB_REF_NAME#v}"
+          if info=$(npm view "$pkg" dist.integrity --prefer-online --json); then
+            integrity="sha512-$(openssl dgst -sha512 -binary ./*.tgz | openssl base64 -A)"
+            [ "$(jq -r '.. | strings' <<< "$info")" = "$integrity" ] || { echo "$pkg 已发布，但内容与本次包不一致。" >&2; exit 1; }
+            echo "$pkg 已发布且内容一致，跳过发布。"
+          elif [ "$(jq -r '.error.code' <<< "$info")" = E404 ]; then
+            npm publish ./*.tgz --access public
+          else
+            exit 1
+          fi
 
-  # 单独一段：建 Release 出错时只重跑这一段，不会再发一次 npm
   github-release:
-    name: 建 GitHub Release
+    name: 公开 GitHub Release
     needs: npm
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: package
-
-      - run: gh release create "$GITHUB_REF_NAME" ./*.tgz remote-files.zip --verify-tag --generate-notes
+      # 重跑旧版本时，不能让插件市场的下载地址退回旧版
+      - run: |
+          newest=$({ gh release view --json tagName -q .tagName || true; echo "$GITHUB_REF_NAME"; } | sort -V | tail -1)
+          [ "$newest" = "$GITHUB_REF_NAME" ] && latest=true || latest=false
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$latest"
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

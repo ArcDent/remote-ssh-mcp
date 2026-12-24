@@ -21,7 +21,7 @@ export function truncate(s: string, max = DEFAULT_MAX_CHARS): string {
   return `${head}${head.endsWith("\n") ? "" : "\n"}...[中间省略 ${omitted} 字符]...\n${tail}`;
 }
 
-/** 只删字符串外的空白，重新序列化会丢掉重复键和大整数的精度。 */
+/** 只重新编码字符串，让打码能认出转义的字段名和网址，保留重复键和数字原文。 */
 export function compactJson(s: string): string {
   const t = s.trim();
   if (!/^[[{]/.test(t)) return s;
@@ -30,7 +30,19 @@ export function compactJson(s: string): string {
   } catch {
     return s;
   }
-  return t.replace(/"(?:[^"\\]|\\.)*"|\s+/g, (part) => part[0] === '"' ? part : "") + "\n";
+  let out = "", start = 0;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] !== '"' && t[i] > " ") continue;
+    out += t.slice(start, i);
+    if (t[i] === '"') {
+      // 长字符串里转义太多时，用正则匹配整个字面量会爆栈。
+      const begin = i++;
+      while (t[i] !== '"') i += t[i] === "\\" ? 2 : 1;
+      out += JSON.stringify(JSON.parse(t.slice(begin, i + 1)));
+    }
+    start = i + 1;
+  }
+  return out + t.slice(start) + "\n";
 }
 
 /**
@@ -52,11 +64,11 @@ export const REDACTED = "<redacted>";
 
 /** 名字看得出是密钥的 `name: value` 或 `name=value`，JSON 写法也算。 */
 const SECRET_FIELD_NAME =
-  /(?:pass(?:wd|word)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|management[_-]?key|authorization)/i;
-const SECRET_FIELD = /(?<![\w.-])[\w.-]+["']?[^\S\r\n\u2028\u2029]*([:=])[^\S\r\n\u2028\u2029]*/g;
-const AUTH_VALUE = /["']?(?:Bearer|Basic)\b(?:[^\S\r\n\u2028\u2029]+([\w.~+/=-]{6,}))?/iy;
-// 引号没配对时，仍按无引号的值读到分隔符，不跨行找下一处引号。
-const SECRET_VALUE = /"((?:[^"\\\r\n\u2028\u2029]|\\.)*)"|'((?:[^'\\\r\n\u2028\u2029]|\\.)*)'|["']?([^\s"',;]+)/y;
+  /(?:pass(?:wd|word|phrase)|(?<!by|com)pass(?!e[ds]|ing|enger|age|ive)|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|management[_-]?key|authorization)/i;
+const SECRET_FIELD = /(?<![\w.-])[\w.-]+(?:\\*["'])?[^\S\r\n\u2028\u2029]*([:=])[^\S\r\n\u2028\u2029]*/g;
+const AUTH_VALUE = /(?:\\*["'])?(?:Bearer|Basic)\b(?:[^\S\r\n\u2028\u2029]+([\w.~+/=-]{6,}))?/iy;
+// JSON 里再套一层 JSON 时引号写成 \"，要找反斜杠一样多的那个收尾。引号没配对时，仍按无引号的值读到分隔符，不跨行找下一处引号。
+const SECRET_VALUE = /(\\+["'])([^\r\n\u2028\u2029]*?)(?<!\\)\1|"((?:[^"\\\r\n\u2028\u2029]|\\.)*)"|'((?:[^'\\\r\n\u2028\u2029]|\\.)*)'|((?:\\*["'])?)([^\s"',;]+)/y;
 const SYSTEM_ERROR = /(?:Permission denied|Operation not permitted|No such file or directory|Is a directory|Not a directory|File exists|Input\/output error|Read-only file system|Connection refused|Connection timed out)(?:[^\S\r\n\u2028\u2029]|\))*$/my;
 /** 单凭格式就认得出的凭据。 */
 const SECRET_SHAPES = [
@@ -64,10 +76,10 @@ const SECRET_SHAPES = [
   /\b(?:sk-[\w-]{16,}|ghp_\w{20,}|github_pat_\w{20,}|hskey-[\w-]{10,}|xox[abp]-[\w-]{10,}|AKIA[0-9A-Z]{16})/g,
 ];
 
-/** 从 :// 回看协议名，避免在长串点号上反复扫描，也保留 diff 行首的加减号。 */
+/** 从 :// 回看协议名，JSON 里写成 :\/\/ 的也算。避免在长串点号上反复扫描，也保留 diff 行首的加减号。 */
 function redactUrlCredentials(s: string): string {
   let out = "", start = 0;
-  for (let sep = s.indexOf("://"); sep !== -1; sep = s.indexOf("://", sep + 3)) {
+  for (const { 0: mark, index: sep } of s.matchAll(/:\\*\/\\*\//g)) {
     let scheme = sep;
     while (scheme > 0 && /[a-zA-Z0-9+.-]/.test(s[scheme - 1])) scheme--;
     // grep 行号和 diff 颜色码也可能落在这段里，协议从单词边界上的字母开始。
@@ -77,7 +89,7 @@ function redactUrlCredentials(s: string): string {
     }
     if (scheme === sep) continue;
 
-    let colon = sep + 3;
+    let colon = sep + mark.length;
     while (colon < s.length && !/[/\s:@]/.test(s[colon])) colon++;
     if (s[colon] !== ":") continue;
     let at = colon + 1;
@@ -89,8 +101,11 @@ function redactUrlCredentials(s: string): string {
   return out + s.slice(start);
 }
 
-/** 只把末尾没有配对的右括号留给外层 JSON。 */
+/** 末尾的反斜杠属于后面的引号，没有配对的右括号属于外层 JSON，都不算进值里。 */
 function unquotedValue(value: string): string {
+  let length = value.length;
+  while (value[length - 1] === "\\") length--;
+  value = value.slice(0, length);
   if (!/[}\]]$/.test(value)) return value;
   const closing: string[] = [];
   let end = 0;
@@ -116,6 +131,7 @@ export function redact(s: string): string {
   for (let field; (field = SECRET_FIELD.exec(s));) {
     if (!SECRET_FIELD_NAME.test(field[0])) continue;
     const offset = SECRET_FIELD.lastIndex;
+    if (field[1] === ":" && field[0].includes('"') && (s[offset] === "[" || s[offset] === "{")) continue;
     // 小写的 basic、bearer 在正文里是普通单词，只有跟在字段名后面才当成凭据。
     AUTH_VALUE.lastIndex = offset;
     const auth = AUTH_VALUE.exec(s);
@@ -131,10 +147,10 @@ export function redact(s: string): string {
     SECRET_VALUE.lastIndex = offset;
     const match = SECRET_VALUE.exec(s);
     if (!match) continue;
-    const value = match[1] ?? match[2] ?? unquotedValue(match[3]);
-    SECRET_FIELD.lastIndex = SECRET_VALUE.lastIndex;
+    const value = match[2] ?? match[3] ?? match[4] ?? unquotedValue(match[6]);
     if (value.length < 6 || /^[/${<]/.test(value) || /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)$/.test(value)) continue;
-    const begin = offset + (/^["']/.test(match[0]) ? 1 : 0);
+    SECRET_FIELD.lastIndex = SECRET_VALUE.lastIndex;
+    const begin = offset + (match[1] ?? match[5] ?? '"').length;
     out += s.slice(start, begin) + REDACTED;
     start = begin + value.length;
   }

@@ -80,10 +80,8 @@ async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>, o
   if (a.stdin !== undefined && a.cmds) return text("stdin 只能配 cmd，不能配 cmds。", true);
   if (a.conn && hosts.length > 1) return text("conn 只能配一台主机。", true);
   if (a.container !== undefined && (!a.container.trim() || a.container.startsWith("-"))) return text("container 要写容器名或 ID。", true);
-  const runs: Run[] = hosts.flatMap((host) => {
-    const shell = a.shell ?? shells.get(host) ?? "posix";
-    return entries.map(([label, cmd]) => ({ host, label, cmd, shell }));
-  });
+  const targets = hosts.map((host) => ({ host, shell: a.shell ?? shells.get(host) ?? "posix" }));
+  const runs: Run[] = targets.flatMap((t) => entries.map(([label, cmd]) => ({ ...t, label, cmd })));
   if (runs.length > MAX_RUNS) return text(`要跑的段数太多（${runs.length}）：主机数 × 命令数最多 ${MAX_RUNS}。`, true);
   if (a.container && runs.some((r) => r.shell !== "posix")) return text("container 只支持 shell posix。", true);
   const badSudo = runs.map((r) => sudoRefusal({ sudo: a.sudo, pswd: a.pswd, posix: r.shell === "posix" })).find(Boolean);
@@ -101,12 +99,14 @@ async function exec(a: ExecArgs, extra: ToolExtra, shells: Map<string, Shell>, o
   const timeoutS = clampTimeout(a.timeout);
   const onTick = progressReporter(extra, timeoutS);
   const access = { sudo: a.sudo, pswd: a.pswd, conn: a.conn };
-  const verify = hosts.filter((host) => {
+  const verify = targets.filter(({ host }) => {
     const { pswd } = pickSudoPassword(host, access);
     return entries.length > 1 && (pswd !== undefined || a.conn?.password !== undefined);
   });
   // 同一台主机的各段共享一次验证，免得并发试错锁住账号。
-  const checks = new Map(verify.map((host) => [host, runRaw(host, "true", { ...access, timeoutS: 30, signal: extra.signal })]));
+  const checks = new Map(verify.map(({ host, shell }) => [host, runRaw(host, "exit 0", {
+    ...access, timeoutS: 30, signal: extra.signal, posix: shell === "posix",
+  })]));
   const results = await Promise.all(
     runs.map(async (r, i) => {
       const check = await checks.get(r.host);

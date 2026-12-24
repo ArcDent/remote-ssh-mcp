@@ -16,6 +16,8 @@ claude mcp add remote-ssh -s user -- npx -y @arcdent/remote-ssh-mcp
 claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 ```
 
+插件和 `remote-ssh-mcp` 一起更新。更新后重启 Claude Code，让服务也换成新版：旧版服务不会核对文件有没有被别人改过，整份覆盖时可能冲掉别人的改动。
+
 如需在模型里直接调用 `file_write` 的高级参数（如写后自动验证回滚 `after`、追加写 `append`、临时连接 `conn` 或显式 `pswd`），可在插件配置里把 `showFileWrite` 打开，默认关闭。
 
 ## 用法
@@ -34,7 +36,7 @@ claude plugin install remote-files --marketplace ArcDent/remote-ssh-mcp
 | Read PDF | 最大 2 MiB，校 `%PDF-` 魔数，不支持 `/ssh-sudo/`；Claude 主会话未传 `pages` 时返回原生 PDF 块，传 `pages` 最多 20 页、子代理或非 Claude 模型时经远端 `pdftotext` 提取纯文本并默认打码 |
 | Read `.ipynb` | 最大 2 MiB，支持 `/ssh-sudo/`，经远端 `python3` 提取纯文本单元格与输出并默认打码，按单元格分页，省略富媒体输出；只读 |
 | Edit | 只改其中几处，支持 `replace_all`，文件最大 1 MB；拒绝改写远端 PDF 与 `.ipynb` |
-| Write | 新建文件，或整份覆盖这次会话里读全过、写过且无并发写入冲突的文件；没读全的已有文件会被拒绝；拒绝覆盖远端 PDF 与 `.ipynb` |
+| Write | 新建文件，或整份覆盖这次会话里读全过或刚写过的文件，之后被别的途径改过就拒绝，要重新读全；主会话和子代理各算各的；拒绝覆盖远端 PDF 与 `.ipynb` |
 | Bash | 前台单机简单命令，支持 `cd /ssh/<别名>/<目录> && <命令>` 或受限静态查看 `ls`、`head`、`tail`；工作目录不跨调用保留，复杂命令和后台任务请用 `exec` |
 | Monitor | 实时流式跟踪远端日志 `tail -F /ssh/<别名>/...` 或单机目录下的命令和 `while`/`until` 轮询；经 `monitor_open` 私有套接字通道逐行打码返回，停止或超时时按独立进程组停掉远端进程 |
 
