@@ -19,12 +19,10 @@ import { handleSudoMarkers, hostArg, pickSudoPassword, sudoRefusal, type ToolFil
 const sessions = new Set<() => void>();
 const hostCounts = new Map<string, number>();
 const CANCEL = Buffer.from("cancel ");
-let shutdownEpoch = 0;
 let shutdown = new AbortController();
 const cancelled = () => text("已取消建立远端 Monitor 会话。", true);
 
 export function closeAllMonitors(): void {
-  shutdownEpoch++;
   shutdown.abort();
   shutdown = new AbortController();
   for (const stop of sessions) stop();
@@ -129,19 +127,13 @@ export function registerMonitor(server: McpServer, on: ToolFilter, timers: Timer
       if (refusal) return text(refusal, true);
       const denied = checkCommand(cmd, undefined, false, on("reboot"));
       if (denied) return text(denied, true);
-      const epoch = shutdownEpoch;
       const opening = AbortSignal.any([extra.signal, shutdown.signal]);
       if (opening.aborted) return cancelled();
-      const probe = await probeHost(host, undefined, opening);
-      if (opening.aborted || epoch !== shutdownEpoch) return cancelled();
-      if (probe.failure) return { ...formatResult(probe.failure), isError: true };
-      if (!probe.timeout) return text("这台主机没有 GNU timeout，断开后无法保证停掉远端监控进程。", true);
       if (sessions.size >= 16) return text("同时最多开启 16 个远端 Monitor 会话。", true);
-      if ((hostCounts.get(host) ?? 0) >= 4) return text("同一台主机最多开启 4 个远端 Monitor 会话。", true);
 
-      return listen(host, timers, opening, async (stdin, stdout, signal, onExit) => {
+      return listen(host, timers, opening, async (stdin, stdout, signal, onExit, msys) => {
         const { pswd, stored } = pickSudoPassword(host, options);
-        const timed = remoteTimeoutWrap(monitorCommand(cmd, probe.msys), timeout, probe.msys);
+        const timed = remoteTimeoutWrap(monitorCommand(cmd, msys), timeout, msys);
         const line = sudo ? sudoWrap(timed, undefined, pswd) : { cmd: timed };
         if (line.stdin) stdin.write(line.stdin);
         const r = await runSsh(host, line.cmd, {
@@ -192,7 +184,7 @@ async function listen(
   host: string,
   { connectMs = 300_000, authMs = 5_000, flushMs = 5_000 }: Timers,
   opening: AbortSignal,
-  run: (stdin: PassThrough, stdout: Writable, signal: AbortSignal, onExit: () => void) => Promise<SshResult>,
+  run: (stdin: PassThrough, stdout: Writable, signal: AbortSignal, onExit: () => void, msys: boolean) => Promise<SshResult>,
 ) {
   const token = Buffer.from(randomBytes(32).toString("hex"));
   const server = createServer();
@@ -200,6 +192,7 @@ async function listen(
   const controller = new AbortController();
   const stdin = new PassThrough();
   let client: Socket | undefined;
+  let counted = false;
   let expiry: NodeJS.Timeout | undefined;
   const dir = resolve(mkdtempSync(join(tmpdir(), "mcp-mon-")));
   const socket = join(dir, "stream");
@@ -215,9 +208,11 @@ async function listen(
 
   function cleanup() {
     if (!sessions.delete(cleanup)) return;
-    const remaining = hostCounts.get(host)! - 1;
-    if (remaining) hostCounts.set(host, remaining);
-    else hostCounts.delete(host);
+    if (counted) {
+      const remaining = hostCounts.get(host)! - 1;
+      if (remaining) hostCounts.set(host, remaining);
+      else hostCounts.delete(host);
+    }
     stopListening();
     stdin.end();
     controller.abort();
@@ -240,8 +235,24 @@ async function listen(
       stopListening();
       unlinkSync(tokenFile);
       if (cancel) return cleanup();
+      // 接收端通过认证才表示用户确认了，等待确认的套接字只占全局名额。
+      const count = hostCounts.get(host) ?? 0;
+      if (count >= 4) return send("[stderr] 同一台主机最多开启 4 个远端 Monitor 会话。");
+      hostCounts.set(host, count + 1);
+      counted = true;
+      const probe = await probeHost(host, undefined, signal);
+      if (signal.aborted) return;
+      if (probe.failure) {
+        startFlush();
+        const error = formatResult(probe.failure).content[0];
+        if (error.type === "text") {
+          for (const line of error.text.split("\n")) if (line !== "[stderr]") await send(`[stderr] ${line}`);
+        }
+        return;
+      }
+      if (!probe.timeout) return send("[stderr] 这台主机没有 GNU timeout，断开后无法保证停掉远端监控进程。");
       const stdout = createLineRedactor(send);
-      const r = await run(stdin, stdout, signal, startFlush);
+      const r = await run(stdin, stdout, signal, startFlush, probe.msys);
       if (signal.aborted) return;
       startFlush();
       if (!stdout.writableFinished) await waitFor(stdout, "finish", signal);
@@ -287,7 +298,6 @@ async function listen(
   });
 
   sessions.add(cleanup);
-  hostCounts.set(host, (hostCounts.get(host) ?? 0) + 1);
   try {
     chmodSync(dir, 0o700);
     writeFileSync(tokenFile, token, { mode: 0o600 });
