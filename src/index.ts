@@ -19,7 +19,7 @@ const on = toolFilter(process.env.SSH_MCP_TOOLS);
 const server = new McpServer(
   { name: "remote-ssh", version },
   { instructions: [
-    "在 ~/.ssh/config 里的主机上做事，按下面选工具，不要在本机 shell 里直接敲 ssh、scp。工具还没加载就先按名字搜索。",
+    "在 ~/.ssh/config 里的主机上做事，按下面选工具，不要在本机 shell 里直接敲 ssh、scp。exec 直接调用，其他工具要用时还没加载再按名字搜索。",
     "- 跑命令：exec。耗时长的把 timeout 设大直接跑，不用放后台再轮询。",
     on("pipe") && "- 把本机文件传到主机，或在主机之间搬数据：pipe。",
     on("reboot") && "- 重启 Linux 或 Windows 主机，包括重启进 BIOS/UEFI 设置：reboot。exec、pipe 里的重启命令默认会被拦下。",
