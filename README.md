@@ -17,16 +17,16 @@
 
 ## 实测对比
 
-用同一套 10 道 Linux 运维题，对 DeepSeek v4.1 Flash 进行实际测试，结果如下：
+用同一套 10 道 Linux 运维题，对 DeepSeek v4.1 Flash 进行实际测试，每题每种模式跑一次，结果如下：
 
 - 在三种模式下均 10/10 满分通过
-- 相比只用 Bash 和 SSH，装上 `remote-ssh-mcp` 和 `remote-files` 插件后，每题平均少用 **44%** Token，耗时缩短 **40%**
-- LLM 全程没有手敲 ssh 命令，因而也规避了可能出现的拼写问题
+- 相比只用 Bash 和 SSH，装上 `remote-ssh-mcp` 和 `remote-files` 插件后，每题平均少用 **57%** Token，耗时缩短 **51%**
+- 装上插件后，LLM 全程没有手敲 ssh 命令，因而也规避了可能出现的拼写问题
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-ds-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmark-ds-light.svg">
-  <img alt="remote-ssh-mcp v0.6.0 实测：不用工具、只装 MCP、MCP 加插件三种模式的每题平均 Token 分别为 219k、191k、123k，平均总耗时分别为 49.7、44.8、29.9 秒。" src="docs/assets/benchmark-ds-light.svg">
+  <img alt="remote-ssh-mcp 实测（2026 年 12 月）：不用工具、只装 MCP、MCP 加插件三种模式的每题平均 Token 分别为 249k、129k、107k，平均总耗时分别为 48.3、27.4、23.5 秒。" src="docs/assets/benchmark-ds-light.svg">
 </picture>
 
 ## 安装
