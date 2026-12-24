@@ -77,16 +77,19 @@ export function connArgs(host: string, c: Conn, configPath?: string): ConnArgs {
     );
   }
   if (c.password !== undefined) {
+    const first = c.identity !== undefined ? "publickey," : "";
     args.push(
       "-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1",
-      "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "StrictHostKeyChecking=accept-new",
+      "-o", `PreferredAuthentications=${first}password,keyboard-interactive`, "-o", "StrictHostKeyChecking=accept-new",
     );
   }
   const result: ConnArgs = { args, password: c.password };
   if (c.identity !== undefined) {
     // -i 只会追加密钥。跳板仍要读原配置，只有目标别名要去掉原来的密钥和证书。
     const config = resolvedConfig(host, configPath).replace(/^(host|identityfile|certificatefile) .*\n/gm, "")
-      .replace(/^(identityagent|controlpath) (.* .*)$/gm, '$1 "$2"');
+      .replace(/^(identityagent|controlpath) (.* .*)$/gm, '$1 "$2"')
+      .replace(/^(userknownhostsfile|globalknownhostsfile) (.+)$/gm, (_, name, list) =>
+        `${name} ${knownHostsFiles(list).map((p) => `"${p}"`).join(" ")}`);
     result.identityConfig = `Host ${host}\n${config}Host * !${host}\nInclude "${configPath ?? DEFAULT_SSH_CONFIG}"\n`;
   }
   return result;
@@ -96,6 +99,20 @@ export function connArgs(host: string, c: Conn, configPath?: string): ConnArgs {
 export function localFile(p: string): string | null {
   const full = p.replace(/^~(?=\/|$)/, homedir());
   return existsSync(full) && statSync(full).isFile() ? full : null;
+}
+
+/** ssh -G 去掉了引号。能拼成现有文件的路径合起来，没建的文件也要留给 ssh。 */
+function knownHostsFiles(list: string): string[] {
+  const parts = list.split(" ");
+  for (let i = 0; i < parts.length; i++) {
+    for (let j = parts.length - 1; j >= i; j--) {
+      const path = parts.slice(i, j + 1).join(" ");
+      if (!localFile(path)) continue;
+      parts.splice(i, j - i + 1, path);
+      break;
+    }
+  }
+  return parts;
 }
 
 /**
@@ -111,11 +128,14 @@ export function knownHostName(host: string, configPath?: string): string | null 
   const hostname = conf.get("hostname") ?? host;
   const port = conf.get("port") ?? "22";
   const name = conf.get("hostkeyalias") ?? (port === "22" ? hostname : `[${hostname}]:${port}`);
-  const files = `${conf.get("userknownhostsfile") ?? ""} ${conf.get("globalknownhostsfile") ?? ""}`.split(/\s+/);
-  const found = files
-    .filter(Boolean)
-    .some((f) => spawnSync("ssh-keygen", ["-F", name, "-f", f.replace(/^~(?=\/|$)/, homedir())]).status === 0);
-  return found ? name : null;
+  for (const list of [conf.get("userknownhostsfile"), conf.get("globalknownhostsfile")]) {
+    if (!list) continue;
+    for (const path of knownHostsFiles(list)) {
+      const file = localFile(path);
+      if (file && spawnSync("ssh-keygen", ["-F", name, "-f", file]).status === 0) return name;
+    }
+  }
+  return null;
 }
 
 /** 带 conn.password 时 askpass 从这个环境变量取密码。 */
@@ -125,9 +145,12 @@ const SSH_PW_ENV = "MCP_SSH_PW";
 function tempAskpass(): { file: string; remove: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "mcp-askpass-"));
   const file = join(dir, "askpass");
-  writeFileSync(file, `#!/bin/sh\n[ -e "$0.used" ] && exit 1\n: > "$0.used"\nprintf '%s\\n' "$${SSH_PW_ENV}"\n`, {
-    mode: 0o700,
-  });
+  writeFileSync(file, `#!/bin/sh
+case "$1" in *passphrase*) exit 1;; esac
+[ -e "$0.used" ] && exit 1
+: > "$0.used"
+printf '%s\\n' "$${SSH_PW_ENV}"
+`, { mode: 0o700 });
   return { file, remove: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
@@ -171,7 +194,7 @@ export function clampTimeout(timeoutS?: number): number {
  * 限制本机并发子进程和远端 sshd 同时认证的连接数。sshd 的 MaxStartups 默认是 10:30:100，
  * 同一主机最多同时运行 8 个 ssh，其余排队等待。
  */
-const MAX_SESSIONS_PER_HOST = 8;
+export const MAX_SESSIONS_PER_HOST = 8;
 
 /** 同时最多放 `max` 个进入，其余按顺序排队。 */
 export class Gate {

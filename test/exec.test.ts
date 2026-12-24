@@ -38,8 +38,8 @@ it("cmds 只有一条也返回段名，不单独验证密码", async () => {
 it("每台主机只验证一次密码，失败只跳过本机各段", async () => {
   vi.mocked(runRaw).mockResolvedValueOnce({ ...ok, code: 1, stderr: "拒绝" });
   const r = await call({ host: ["web1", "web2"], cmds, sudo: true, pswd: "pw" });
-  expect(runRaw).toHaveBeenCalledWith("web1", "true", expect.objectContaining({ sudo: true, pswd: "pw", signal, timeoutS: 30 }));
-  expect(vi.mocked(runRaw).mock.calls.map(([h, c]) => `${h} ${c}`)).toEqual(["web1 true", "web2 true", "web2 uname", "web2 df"]);
+  expect(runRaw).toHaveBeenCalledWith("web1", "exit 0", expect.objectContaining({ sudo: true, pswd: "pw", signal, timeoutS: 30, posix: true }));
+  expect(vi.mocked(runRaw).mock.calls.map(([h, c]) => `${h} ${c}`)).toEqual(["web1 exit 0", "web2 exit 0", "web2 uname", "web2 df"]);
   expect(r.content[0].text).toMatch(/web1\/info exit=1.*拒绝.*web1\/disk exit=1.*拒绝.*web2\/info exit=0/s);
 });
 
@@ -47,5 +47,13 @@ it.each([{ sudo: true }, { conn: { password: "pw" } }])("密码文件或登录�
   if (access.sudo) vi.mocked(pickSudoPassword).mockReturnValueOnce({ pswd: "stored" });
   vi.mocked(runRaw).mockResolvedValueOnce({ ...ok, code: 255 });
   await call({ cmds, ...access });
-  expect(runRaw).toHaveBeenCalledExactlyOnceWith("web1", "true", expect.objectContaining({ ...access, signal, timeoutS: 30 }));
+  expect(runRaw).toHaveBeenCalledExactlyOnceWith("web1", "exit 0", expect.objectContaining({ ...access, signal, timeoutS: 30 }));
+});
+
+it.each(["powershell", "pwsh"])("%s 带登录密码时按原生 shell 验证，再运行两段命令", async (shell) => {
+  const conn = { password: "pw" };
+  const r = await call({ shell, conn, cmds: { info: "hostname", disk: "Get-PSDrive" } });
+  expect(runRaw).toHaveBeenNthCalledWith(1, "web1", "exit 0", expect.objectContaining({ conn, posix: false, signal, timeoutS: 30 }));
+  expect(runRaw).toHaveBeenCalledTimes(3);
+  expect(r.content[0].text).toBe("== info exit=0\n== disk exit=0");
 });
